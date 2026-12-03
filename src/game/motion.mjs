@@ -1,8 +1,11 @@
+import {BALL_RADIUS,passTrack,looseBallTrack,createBallTrack} from './ball-physics.mjs';
 import {sampleAuthoredGait,sampleAuthoredSwing} from './locomotion-library.mjs';
+import {cadenceProfile,gaitTiming,pathSpeed} from './gait-clock.mjs';
 import {sampleKickReference} from './kick-reference.mjs';
 // Pure, time-addressable football motion. The same poses drive live play and VAR.
 export const SHOULDER_LOCAL_Y=.105;
-export const BALL_RADIUS=.115,BOOT_TOE=.245,GROUND_FOOT=.094;
+export {BALL_RADIUS} from './ball-physics.mjs';
+export const BOOT_TOE=.245,GROUND_FOOT=.094;
 export const clamp=(v,a=0,b=1)=>Math.max(a,Math.min(b,v));
 export const lerp=(a,b,q)=>a+(b-a)*q;
 export const smooth=(a,b,v)=>{const q=clamp((v-a)/(b-a));return q*q*(3-2*q);};
@@ -29,6 +32,16 @@ export function resolveArms(s){
  return {arms,elbows};
 }
 function handFK(s,i,elbow=false){const r=resolveArms(s),fore=add3([0,-.29,0],elbow?[0,0,0]:rotate3([0,-.275,.01],[r.elbows[i],0,0])),chest=add3([(i?1:-1)*.226,SHOULDER_LOCAL_Y,0],rotate3(fore,r.arms[i])),spine=add3([0,.23,0],rotate3(chest,[s.chestPitch||0,s.chestYaw??-(s.twist||0)*.35,s.chestRoll||0])),body=add3([0,.18,0],rotate3(spine,[s.spinePitch||0,s.spineYaw??s.twist??0,s.spineRoll||0])),local=rotate3(body,[s.lean||0,s.pelvisYaw||0,s.roll||0]),world=rotate3(local,[0,s.yaw??s.heading*Math.PI/2,0]);return add3(s.hip,world);}
+// Shared by transitions and the rendered joint constraints.
+export function bootConstraint(s,i){
+ if(s.bootContact?.[i]!==undefined)return clamp(s.bootContact[i]);
+ if(s.phases&&s.footStance&&s.slide===undefined&&s.fall===undefined){
+  const phase=s.phases[i],stance=s.footStance[i];
+  return Math.max(1-ease(stance,stance+.13,phase),ease(.90,1,phase));
+ }
+ return 1-ease(.12,.22,s.feet[i][1]);
+}
+const gripOf=(s,i)=>s.handGrip?.[i]??s.grip??(s.armPose==='slide'?.14:lerp(.18,.46,ease(.75,6.4,s.speed||0)));
 const groundHands=s=>s.handGroundWeight||[0,1].map(i=>s.handGround?.[i]?1:s.armPose==='slide'&&i===1?1:0);
 export function blendPose(a,b,q){
  const dy=Math.atan2(Math.sin((b.yaw??b.heading*Math.PI/2)-(a.yaw??a.heading*Math.PI/2)),Math.cos((b.yaw??b.heading*Math.PI/2)-(a.yaw??a.heading*Math.PI/2)));
@@ -44,116 +57,800 @@ export function blendPose(a,b,q){
  result.elbowFlex=[0,1].map(i=>lerp(a.elbowFlex?.[i]??a.elbow??.35,b.elbowFlex?.[i]??b.elbow??.35,q));
  const grip=s=>s.grip??(s.armPose==='slide'?.10:s.speed>6?.65:s.speed>2?.58:.17);result.grip=lerp(grip(a),grip(b),q);
  result.wristPitch=[0,1].map(i=>lerp(a.wristPitch?.[i]??-.08,b.wristPitch?.[i]??-.08,q));result.wristRoll=[0,1].map(i=>lerp(a.wristRoll?.[i]||0,b.wristRoll?.[i]||0,q));
+ result.wristYaw=[0,1].map(i=>lerp(a.wristYaw?.[i]||0,b.wristYaw?.[i]||0,q));
+ result.handGrip=[0,1].map(i=>lerp(gripOf(a,i),gripOf(b,i),q));
+ result.handSpread=[0,1].map(i=>lerp(a.handSpread?.[i]??.18,b.handSpread?.[i]??.18,q));
+ if(a.bootContact||b.bootContact)result.bootContact=[0,1].map(i=>lerp(bootConstraint(a,i),bootConstraint(b,i),q));
+ if(a.looseBoot||b.looseBoot)result.looseBoot=[0,1].map(i=>lerp(a.looseBoot?.[i]??0,b.looseBoot?.[i]??0,q));
+ if(a.pelvisUnfold||b.pelvisUnfold)result.pelvisUnfold=lerp(a.pelvisUnfold||0,b.pelvisUnfold||0,q);
  return result;
 }
-export function sampleIdle(root,yaw,t=0){
- const clip=sampleAuthoredGait('idle',t/2.5),arms=clip.arms.map(a=>[a[0]*.65,a[1]*.6,a[2]*.65]);
- return {hip:[root[0],.967+Math.sin(t*2)*.004,root[1]],yaw,feet:[localPoint(root,yaw,.06,GROUND_FOOT,.105),localPoint(root,yaw,-.02,GROUND_FOOT,-.105)],lean:.015,armPhase:t*.9,armSwing:.04,elbow:.2,footPitch:[0,0],footYaw:[0,0],armRotations:arms,elbowAngles:clip.elbows.map(x=>x*.65),time:t,action:'대기'};
-}
-export function sampleLocomotion(path,t,{pace=null,phase=0}={}){
- const root=path(t),before=path(t-.01),after=path(t+.01),vx=(after[0]-before[0])/.02,vz=(after[1]-before[1])/.02,speed=Math.hypot(vx,vz);
- // A stopped route keeps a continuous facing supplied by the deterministic
- // route planner. Fade tiny steps into this planted stance instead of jumping
- // between two unrelated sets of foot targets at an arbitrary speed threshold.
- const idleYawAt=at=>{if(typeof path.idleYaw==='function')return path.idleYaw(at);const a=path(at-.35),b=path(at+.35),dx=b[0]-a[0],dz=b[1]-a[1];return Math.hypot(dx,dz)>.015?yawFor(dx,dz):0;};
- const stableYaw=(dx,dz,at,delta=.02)=>{const v=Math.hypot(dx,dz)/delta,raw=yawFor(dx,dz);if(v>=.35)return raw;const idle=idleYawAt(at),q=ease(.02,.35,v);return idle+Math.atan2(Math.sin(raw-idle),Math.cos(raw-idle))*q;};
- const yaw=stableYaw(vx,vz,t,1),gaitWeight=ease(.02,.35,speed),idle=gaitWeight<1?sampleIdle(root,idleYawAt(t),t):null;
- // Cadence follows the actual root velocity. Running has a short support phase
- // and an aerial phase; the recovering heel folds before the knee drives ahead.
- const cadence=Math.max(.05,pace??speed),running=cadence>2.05,sprint=clamp((cadence-2.05)/5),effort=clamp(speed/cadence,.2,1),period=running?lerp(.73,.55,sprint):lerp(1.10,.84,clamp((cadence-.7)/1.35)),kind=running?(cadence>=6?'sprint':'jog'):'walk',authored=sampleAuthoredGait(kind,t/period+phase),stance=running?lerp(.28,.21,sprint):.62;
- if(gaitWeight===0)return {...idle,speed,acceleration:0,turnRate:0,period,stance,phases:[fract(t/period+phase),fract(t/period+phase+.5)],planted:[true,true]};
- const footPitch=[],footYaw=[],phases=[],planted=[],pivot=(anchor,heading,pitch)=>{const p=localPoint([anchor[0],anchor[2]],heading,.18*(1-Math.cos(pitch))+.06*Math.sin(pitch),anchor[1]+.18*Math.sin(pitch)-.06*(1-Math.cos(pitch)));return p;};
- const feet=[0,1].map(i=>{
-   const clock=t/period+phase+i*.5,cycle=Math.floor(clock),p=fract(clock),touchTime=(cycle-phase-i*.5)*period;
-   const touchdown=path(touchTime),touchNext=path(touchTime+period),rootPrev=path(touchTime-.01),rootNext=path(touchTime+.01),touchYaw=stableYaw(rootNext[0]-rootPrev[0],rootNext[1]-rootPrev[1],touchTime);
-   const nextPrev=path(touchTime+period-.01),nextNext=path(touchTime+period+.01),nextYaw=stableYaw(nextNext[0]-nextPrev[0],nextNext[1]-nextPrev[1],touchTime+period);
-   const stride=Math.hypot(rootNext[0]-rootPrev[0],rootNext[1]-rootPrev[1])/.02*period,nextStride=Math.hypot(nextNext[0]-nextPrev[0],nextNext[1]-nextPrev[1])/.02*period;
-   const lateral=i===0?.105:-.105,anchor=localPoint(touchdown,touchYaw,stride*stance*.5,GROUND_FOOT,lateral),nextAnchor=localPoint(touchNext,nextYaw,nextStride*stance*.5,GROUND_FOOT,lateral);
-   phases.push(p);planted.push(p<=stance);
-   if(p<=stance){const toeOff=running?ease(stance*.62,stance,p):0,pitch=toeOff*.42;footPitch.push(pitch);footYaw.push(Math.atan2(Math.sin(touchYaw-yaw),Math.cos(touchYaw-yaw)));return pivot(anchor,touchYaw,pitch);}
-   const q=(p-stance)/(1-stance);
-   const swingYaw=touchYaw+Math.atan2(Math.sin(nextYaw-touchYaw),Math.cos(nextYaw-touchYaw))*smooth(0,1,q);footYaw.push(Math.atan2(Math.sin(swingYaw-yaw),Math.cos(swingYaw-yaw)));
-   if(!running){const foot=vecLerp(anchor,nextAnchor,smooth(0,1,q));foot[1]+=Math.sin(q*Math.PI)**2*.14;footPitch.push(-(Math.sin(q*Math.PI)**2)*.28);return foot;}
-   const authoredSwing=sampleAuthoredSwing(kind,i,q,stance),raised=pivot(anchor,touchYaw,.42),startHeight=raised[1],forwardStart=-(stride*stance*.5)+.18*(1-Math.cos(.42))+.06*Math.sin(.42),forwardEnd=nextStride*stance*.5,velocity=-speed*period*(1-stance),lift=lerp(.37,.49,sprint);
-   let forward,height;
-   if(q<.32){const s=q/.32;forward=hermite(forwardStart,-.30,velocity*.32,1.5*.32,s);height=hermite(startHeight,lift,0,0,s);}
-   else if(q<.68){const s=(q-.32)/.36;forward=hermite(-.30,.20,1.5*.36,.2*.36,s);height=hermite(lift,.29,0,-.65*.36,s);}
-   else{const s=(q-.68)/.32;forward=hermite(.20,forwardEnd,.2*.32,velocity*.32,s);height=hermite(.29,GROUND_FOOT,-.65*.32,0,s);}
-   const authoredWeight=Math.sin(q*Math.PI)**2*.12;footPitch.push(.42*(1-ease(0,.18,q))+Math.sin(q*Math.PI)**2*(.95-1.10*ease(.35,.65,q))+authoredSwing.pitch*authoredWeight);
-   // Curved routes must also leave the exact planted anchor, rather than a
-   // new point computed from the athlete's changed heading at toe-off.
-   height=lerp(GROUND_FOOT,height+authoredSwing.lift*Math.sin(q*Math.PI)**2*.08,effort);const liftTime=touchTime+period*stance,liftRoot=path(liftTime),liftPrev=path(liftTime-.01),liftNext=path(liftTime+.01),liftYaw=stableYaw(liftNext[0]-liftPrev[0],liftNext[1]-liftPrev[1],liftTime),rawStart=localPoint(liftRoot,liftYaw,forwardStart,lerp(GROUND_FOOT,startHeight,effort),lateral),raw=localPoint(root,yaw,forward,height,lateral),correction=1-ease(0,.32,q);
-   return raw.map((v,j)=>v+(raised[j]-rawStart[j])*correction);
- });
- const clock=t/period+phase;
- // Compression and flight share the same height and velocity at their joins.
- const theta=clock*Math.PI*2,load=Math.exp(5*(Math.cos(theta*2-.55)-1));
- let hipHeight=(running?.938:.954)+authored.hip*(running?.26:.35);
- const past=path(t-.12),future=path(t+.12),pastVX=(root[0]-past[0])/.12,pastVZ=(root[1]-past[1])/.12,futureVX=(future[0]-root[0])/.12,futureVZ=(future[1]-root[1])/.12,acceleration=(Math.hypot(futureVX,futureVZ)-Math.hypot(pastVX,pastVZ))/.12,turnRate=Math.atan2(Math.sin(yawFor(futureVX,futureVZ)-yawFor(pastVX,pastVZ)),Math.cos(yawFor(futureVX,futureVZ)-yawFor(pastVX,pastVZ)))/.12,driveLean=clamp(acceleration*.012,-.065,.075),turnLean=clamp(-turnRate*speed*.016,-.10,.10);
- const amplitude=running?.10:.12,pelvisYaw=-authored.body[1]*(running?4.8:2.4),shoulderYaw=pelvisYaw+authored.spine[1]+authored.chest[1],lean=(running?.243+sprint*.083:.035)+authored.hip*.14+driveLean,roll=authored.body[2]*.65+turnLean,sway=authored.sway*.55,bodyRoot=localPoint(root,yaw,0,0,-sway);
- for(let i=0;i<2;i++){const hip=localPoint([bodyRoot[0],bodyRoot[2]],yaw,0,0,i===0?.104:-.104),dx=feet[i][0]-hip[0],dz=feet[i][2]-hip[2],reach=running?.850:.862;hipHeight=softMin(hipHeight,feet[i][1]+.026+Math.sqrt(Math.max(.04,reach*reach-dx*dx-dz*dz)),running?.052:.014);}
- const spinePitch=authored.spine[0]*amplitude,chestPitch=(authored.chest[0]-(running?.52:.14))*amplitude,armRotations=authored.arms.map(a=>[a[0]*(running?1.3:1)+(running?.64:.16),a[1]*.72,a[2]*.60]);
- const gait={hip:[bodyRoot[0],hipHeight,bodyRoot[2]],yaw,feet,footPitch,footYaw,lean,roll,pelvisYaw,spineYaw:authored.spine[1]*.32,chestYaw:authored.chest[1]*.40,spinePitch,chestPitch,spineRoll:authored.spine[2]*.28-turnLean*.3,chestRoll:authored.chest[2]*.28-turnLean*.2,headPitch:clamp(authored.head[0]*.5-lean*.45,-.4,.25),headYaw:authored.head[1]*.30+clamp(turnRate*.12,-.24,.24),headRoll:-roll*.3,armRotations,elbowAngles:authored.elbows,animationSource:authored.source,armPhase:theta-Math.PI/2-.12,armSwing:running?(.66+sprint*.12)*(.6+.4*effort):.34,elbow:running?1.38:.45,elbowFlex:[(running?1.38:.45)+Math.cos(theta-.38)*.18,(running?1.38:.45)-Math.cos(theta-.38)*.18],wristPitch:[-.08+.065*Math.sin(theta-.58),-.08-.065*Math.sin(theta-.58)],speed,acceleration,turnRate,load,phases,planted,period,stance,time:t,action:speed>6?'스프린트':speed>2.05?'달리기':'걷기'};
- if(gaitWeight>=1)return gait;return {...blendPose(idle,gait,gaitWeight),speed,acceleration,turnRate,period,stance,phases,planted};
+const HIP_SIDE = .104;
+const HIP_DROP = -.03;
+
+function fitPelvisToFeet(pose, reach, softness) {
+  const rotation = [pose.lean || 0, pose.pelvisYaw || 0, pose.roll || 0];
+  for (let foot = 0; foot < 2; foot++) {
+    const hip = rotate3([(foot === 0 ? -1 : 1) * HIP_SIDE, HIP_DROP, 0], rotation);
+    const [x, y, z] = rotate3(hip, [0, pose.yaw, 0]);
+    const target = pose.feet[foot];
+    const horizontal = (target[0] - pose.hip[0] - x) ** 2 + (target[2] - pose.hip[2] - z) ** 2;
+    const height = target[1] - y + Math.sqrt(Math.max(.02, reach ** 2 - horizontal));
+    pose.hip[1] = softMin(pose.hip[1], height, softness);
+  }
+  return pose;
 }
 
-// Authored slide: the outer thigh supports the body, one leg reaches and the
-// other folds beneath the pelvis. Contact targets still use the actual boot tip.
-export function sampleSlideTackle(contact,yaw,t,contactTime,{pitch=0,reaction='careless'}={}){
- const u=t-contactTime,height=contact[1],toeFore=-BOOT_TOE*Math.cos(pitch),ankleY=height+BOOT_TOE*Math.sin(pitch),finalRoll=-1.15,finalLean=-.12,hipY=height>.4?.26:.24;
- // Anatomical hip offset after body roll, then pitch (Euler XYZ).
- const hipLocalX=-.104*Math.cos(finalRoll)+.03*Math.sin(finalRoll),hipLocalY=-.104*Math.sin(finalRoll)-.03*Math.cos(finalRoll),hipLocalFore=hipLocalY*Math.sin(finalLean),hipLocalH=hipLocalY*Math.cos(finalLean),lateral=-.24;
- const dy=ankleY-(hipY+hipLocalH),dl=0-(lateral-hipLocalX),reach=Math.sqrt(.865*.865-dy*dy-dl*dl),finalFore=toeFore-reach-hipLocalFore;
- const path=tt=>{const v=tt-contactTime,s=finalFore+(v<0?v*4.4:.56*(1-Math.exp(-v/(.56/4.4)))),l=lateral+.90*(1-smooth(-.8,-.04,v)),p=localPoint([contact[0],contact[2]],yaw,s,0,l);return [p[0],p[2]];};
- const run=sampleLocomotion(path,t,{pace:4.4,phase:.08}),root=path(t),lower=smooth(-.55,-.12,u),extend=smooth(-.48,-.015,u);
- const hipHeight=lerp(run.hip[1],hipY,lower),root2=[root[0],root[1]],leading=localPoint(root2,yaw,lerp(.09,toeFore-finalFore,extend),lerp(GROUND_FOOT,ankleY,smooth(-.25,0,u)),lerp(.105,-lateral,extend)),trailing=localPoint(root2,yaw,-.24,.115,-.20);
- const pose={hip:[root[0],hipHeight,root[1]],yaw,feet:[leading,trailing],footPitch:[pitch*smooth(-.25,0,u),-.18*lower],lean:lerp(run.lean,finalLean,lower),roll:finalRoll*lower,spineRoll:.12*lower,chestRoll:.12*lower,spinePitch:.08*lower,armPose:'slide',slide:lower,armPhase:run.armPhase,armSwing:.3,elbow:1.1,kneeHints:[localPoint(root2,yaw,.42,hipHeight+.21,.12),localPoint(root2,yaw,.29,.145,-.26)],handTargets:[localPoint(root2,yaw,.12,hipHeight+.77,.02),localPoint(root2,yaw,-.38,.085,-.52)],elbowHints:[localPoint(root2,yaw,.02,hipHeight+.60,.16),localPoint(root2,yaw,-.48,hipHeight+.24,-.68)],handWeight:smooth(.35,1,lower),headPitch:.10,headYaw:.23,headRoll:.14,action:u<-.55?'태클 접근':u<-.12?'골반 내리기':u<0?'다리 뻗기':u<.15?'태클 접촉':'슬라이드 감속'};
- pose.spinePitch+=recoil(u-.025,.085,.22,.36);pose.chestPitch=recoil(u-.060,-.07,.24,.36);pose.headPitch+=recoil(u-.09,.07,.28,.40);pose.roll+=recoil(u-.015,-.035,.20,.32);
- let result=blendPose(run,pose,ease(-.62,-.32,u));result.time=t;
- if(u>.40){
-   const root3=path(contactTime+.9),kneel=sampleIdle(root3,yaw,t);kneel.hip[1]=.52;kneel.lean=.32;kneel.roll=-.16;kneel.feet=[localPoint(root3,yaw,.28,.10,.15),localPoint(root3,yaw,-.30,.10,-.15)];kneel.kneeHints=[localPoint(root3,yaw,.28,.35,.15),localPoint(root3,yaw,.05,.08,-.15)];kneel.handTargets=[localPoint(root3,yaw,.20,.78,.14),localPoint(root3,yaw,.48,.12,-.35)];kneel.elbowHints=[localPoint(root3,yaw,.10,.65,.25),localPoint(root3,yaw,.30,.30,-.4)];kneel.handWeight=1;kneel.handGround=[false,true];kneel.headYaw=.28;kneel.action='손을 짚고 무릎 세우기';
-   result=blendPose(result,kneel,smooth(.40,.95,u));
-   const stand=sampleIdle(root3,yaw,t);stand.gesture=reaction==='clean'?'observe':'appeal';stand.gestureWeight=smooth(1.15,1.7,u);stand.headYaw=reaction==='clean'?-.40:.40;stand.action=reaction==='clean'?'몸을 일으켜 공을 따라가기':'몸을 일으키며 주심 확인';result=blendPose(result,stand,smooth(.95,1.65,u));
-   if(reaction==='clean'&&u>1.65){const chasePath=tt=>{const v=Math.max(0,tt-contactTime-1.65),move=3.5*(v-.25*(1-Math.exp(-v/.25))),p=localPoint(root3,yaw,move,0,-move*.22);return [p[0],p[2]];},chase=sampleLocomotion(chasePath,t,{pace:3.5,phase:.15});result=blendPose(result,chase,smooth(1.65,2.0,u));result.action='일어나 공을 따라가기';}
- }
- return result;
+const shortestAngle = (from, to) => Math.atan2(Math.sin(to - from), Math.cos(to - from));
+
+export function sampleIdle(root, yaw, t = 0) {
+  const motion = sampleAuthoredGait('idle', t / 11.66667);
+  // Breathing moves the chest. Ankles and hips compensate in place.
+  const breath = Math.sin(t * Math.PI / 2.12 + Math.sin(yaw) * .39);
+  const weight = Math.sin(t * Math.PI / 3.75 + Math.sin(yaw) * .76);
+  const hip = localPoint(root, yaw, .012, .998 + motion.hip * .27, -motion.sway * .58);
+  return fitPelvisToFeet({
+    hip, yaw, time: t, action: '대기',
+    feet: [
+      localPoint(root, yaw, .052, GROUND_FOOT, .126),
+      localPoint(root, yaw, -.034, GROUND_FOOT, -.112),
+    ],
+    lean: .017 + motion.body[0] * .29,
+    roll: motion.body[2] * .28 - .018 * weight,
+    pelvisYaw: motion.body[1] * .46,
+    spinePitch: motion.torso[0] * .26 - .004 * breath,
+    spineYaw: motion.torso[1] * .22,
+    chestPitch: motion.torso[0] * .42 + .012 * breath,
+    chestYaw: motion.torso[1] * .45,
+    chestRoll: motion.torso[2] * .36 + .012 * weight,
+    headPitch: (motion.head[0] - .20) * .30,
+    headYaw: motion.head[1] * .40,
+    headRoll: motion.head[2] * .30,
+    footPitch: [0, 0], footYaw: [-.16, .14],
+    armRotations: motion.arms.map((arm, i) => [
+      arm[0] * .76,
+      arm[1] * .65,
+      arm[2] * .68 + (i === 0 ? -.025 : .025),
+    ]),
+    elbowAngles: motion.elbows.map(angle => angle * .70),
+    wristPitch: [-.045 + .018 * breath, -.055 - .012 * breath],
+    wristYaw: [-.77 + .035 * weight, .73 + .025 * weight],
+    wristRoll: [.035 + .025 * weight, -.03 + .018 * weight],
+    handGrip: [.15 + .025 * weight, .19 - .022 * weight],
+    handSpread: [.11, .095], grip: .17,
+    animationSource: motion.source,
+  }, .8765, .006);
 }
 
-// Contact-driven reactions, shared by the match and the motion viewer. Ankle
-// contact is fixed at u=0; upper-body protection begins within the next frames.
-export function sampleFoulReaction(origin,yaw,t,contactTime,type='careless'){
- const u=t-contactTime,runPath=tt=>{const p=localPoint(origin,yaw,-.20+(tt-contactTime)*4.8,0);return [p[0],p[2]];},running=sampleLocomotion(runPath,t,{pace:4.8,phase:.2}),stride=ease(-.30,-.03,u),reaction=smooth(0,.09,u),impactAt=type==='serious'?.30:.38,fall=ease(0,impactAt,u),s=-.20+(u<0?u*4.8:1.15*(1-Math.exp(-u/(1.15/4.8)))),root=localPoint(origin,yaw,s,0),root2=[root[0],root[2]],side=type==='reckless'||type==='serious';
- const near=vecLerp(localPoint(origin,yaw,-.20+Math.min(0,u)*4.8+.18,.10,.13),localPoint(origin,yaw,0,.10,.13),stride),far=localPoint(root2,yaw,lerp(-.25,-.58,fall),lerp(.14,.10,fall),-.13);
- const released=smooth(.035,.27,u),nearEnd=localPoint(root2,yaw,-.24,.12,.13);for(let i=0;i<3;i++)near[i]=lerp(near[i],nearEnd[i],released);near[1]+=.16*Math.sin(fall*Math.PI);
- const pose={hip:[root[0],lerp(.88,side?.26:.30,fall),root[2]],yaw,feet:[near,far],footPitch:[0,0],footYaw:[0,0],lean:.07+reaction*(side?.32:.28)+fall*(side?.16:.92),roll:side?fall*(type==='serious'?-1.38:1.24):fall*.07,spinePitch:fall*.10,chestPitch:-fall*.03,headPitch:-fall*.18,headYaw:side?fall*.23:0,armSwing:.2,elbow:.8,pain:reaction*(type==='serious'?1:type==='reckless'?.75:.35),grip:0,time:t,fall,reactionType:type,action:u<0?'접촉 전 디딤':u<.09?'접촉 / 즉각 균형 반응':'손으로 충격을 받아내기'};
- pose.hip[1]+=recoil(u-impactAt,.027,.20,.34);pose.spinePitch+=recoil(u-.028,.10,.22,.34)+recoil(u-impactAt,.06,.22,.36);pose.chestPitch+=recoil(u-.065,-.075,.24,.36);pose.headPitch+=recoil(u-.095,.08,.26,.40);pose.headRoll=recoil(u-.08,side?.08:.04,.24,.36);
- pose.kneeHints=[0,1].map(i=>vecLerp(localPoint(root2,yaw,.75,.72,i===0?.13:-.13),localPoint(root2,yaw,.10,.32,i===0?.42:-.42),smooth(.09,.36,u)));
- pose.handTargets=[localPoint(root2,yaw,side?.20:.60,side?.30:.11,.22),localPoint(root2,yaw,side?.35:.58,.12,-.24)];pose.elbowHints=[localPoint(root2,yaw,.3,.45,.35),localPoint(root2,yaw,.30,.35,-.35)];pose.handWeight=smooth(.045,.27,u);pose.handGround=side?[false,true]:[true,true];
- let state=blendPose(running,pose,stride);
- if(type==='advantage'){
-   const path=tt=>{const v=tt-contactTime,p=localPoint(origin,yaw,-.20+v*4.4,0);return [p[0],p[2]];},recover=sampleLocomotion(path,t,{pace:4.4,phase:.2});recover.lean+=.20*Math.sin(clamp(u/.44)*Math.PI);recover.roll+=.11*Math.sin(clamp(u/.44)*Math.PI);recover.armSwing+=.25*Math.sin(clamp(u/.44)*Math.PI);recover.action=u<.40?'발을 다시 딛고 균형 회복':'공격을 계속 이어가기';return fitKickReach(blendPose(state,recover,smooth(0,.12,u)));
- }
- if(u>.45&&side){state.action='옆으로 굴러 다리 보호';const q=ease(.45,.85,u),sign=type==='serious'?-1:1;state.handGroundWeight=[0,1-q];state.handTargets=[vecLerp(pose.handTargets[0],localPoint(root2,yaw,-.16,.18,sign*.12),q),vecLerp(pose.handTargets[1],localPoint(root2,yaw,-.28,.17,sign*.02),q)];state.elbowHints=[vecLerp(pose.elbowHints[0],localPoint(root2,yaw,.03,.36,sign*.42),q),vecLerp(pose.elbowHints[1],localPoint(root2,yaw,.15,.33,sign*.35),q)];state.headPitch=lerp(state.headPitch,.18,q);state.grip=q*.45;}
- if(!side&&u>.68){
-   const kneel=sampleIdle(root2,yaw,t);kneel.hip[1]=.53;kneel.lean=.35;kneel.feet=[localPoint(root2,yaw,.20,.10,.13),localPoint(root2,yaw,-.35,.10,-.13)];kneel.kneeHints=[localPoint(root2,yaw,.25,.36,.13),localPoint(root2,yaw,.1,.08,-.13)];kneel.handTargets=[localPoint(root2,yaw,.43,.12,.23),localPoint(root2,yaw,.15,.66,-.23)];kneel.elbowHints=[localPoint(root2,yaw,.28,.32,.33),localPoint(root2,yaw,.10,.55,-.34)];kneel.handWeight=1;kneel.handGround=[true,false];kneel.pain=type==='clean'?.05:.18;kneel.action='손을 짚고 한쪽 발로 일어나기';state=blendPose(state,kneel,smooth(.68,1.15,u));
-   const standing=sampleIdle(root2,yaw,t);standing.headYaw=.40;standing.gesture=type==='clean'?'observe':'appeal';standing.gestureWeight=smooth(1.25,1.9,u);standing.pain=type==='clean'?0:.1;standing.action='일어나 주심과 공의 위치 확인';state=blendPose(state,standing,smooth(1.15,1.9,u));
- }
- return fitKickReach(state);
+function blendGait(from, to, amount) {
+  if (amount === 0) return from;
+  if (amount === 1) return to;
+  return {
+    source: amount < .5 ? from.source : to.source,
+    hip: lerp(from.hip, to.hip, amount),
+    sway: lerp(from.sway, to.sway, amount),
+    body: vecLerp(from.body, to.body, amount),
+    torso: vecLerp(from.torso, to.torso, amount),
+    head: vecLerp(from.head, to.head, amount),
+    arms: from.arms.map((arm, i) => vecLerp(arm, to.arms[i], amount)),
+    elbows: vecLerp(from.elbows, to.elbows, amount),
+  };
 }
 
-// A lofted kick follows gravity, with a smaller rebound after its first landing.
-// Ground passes stay on the turf instead of floating in a decorative sine wave.
-export function sampleBallFlight(start,end,elapsed,duration,{loft=false,bounce=false}={}){
- const u=clamp(elapsed,0,duration),q=u/duration,ball=vecLerp(start,end,q);
- if(loft)ball[1]=start[1]+((end[1]-start[1])/duration+4.905*duration)*u-4.905*u*u;
- if(elapsed>duration&&bounce){const v=(4.905*duration-(end[1]-start[1])/duration)*.30,flight=2*v/9.81,s=clamp(elapsed-duration,0,flight),coast=s+Math.max(0,elapsed-duration-flight)*.35;ball[0]+=(end[0]-start[0])/duration*coast*.58;ball[2]+=(end[2]-start[2])/duration*coast*.58;ball[1]=Math.max(BALL_RADIUS,end[1]+v*s-4.905*s*s);}
- ball[1]=Math.max(BALL_RADIUS,ball[1]);return ball;
+function gaitAt(phase, run, sprint) {
+  const jogging = () => sampleAuthoredGait('jog', phase);
+  const running = () => sprint === 1 ? sampleAuthoredGait('sprint', phase)
+    : sprint === 0 ? jogging()
+    : blendGait(jogging(), sampleAuthoredGait('sprint', phase), sprint);
+  if (run === 0) return sampleAuthoredGait('walk', phase);
+  if (run === 1) return running();
+  return blendGait(sampleAuthoredGait('walk', phase), running(), run);
+}
+
+function rollBoot(anchor, yaw, heading, pitch, pivotForward, pivotHeight) {
+  const pivot = [0, pivotHeight, pivotForward];
+  const planted = rotate3(pivot, [0, heading, 0]);
+  const tilted = rotate3(rotate3(pivot, [pitch, shortestAngle(yaw, heading), 0]), [0, yaw, 0]);
+  return anchor.map((value, axis) => value + planted[axis] - tilted[axis]);
+}
+
+function swingSample(index, progress, run, sprint) {
+  const sample = kind => sampleAuthoredSwing(kind, index, progress);
+  const blend = (a, b, q) => ({pitch: lerp(a.pitch, b.pitch, q), lift: lerp(a.lift, b.lift, q)});
+  if (run === 0) return sample('walk');
+  const running = sprint === 1 ? sample('sprint') : sprint === 0 ? sample('jog')
+    : blend(sample('jog'), sample('sprint'), sprint);
+  return run === 1 ? running : blend(sample('walk'), running, run);
+}
+
+// A costume can sample the same route at its own foot contact times.
+function gaitRoute(pose,path,timeAt) {
+  Object.defineProperties(pose,{
+    gaitPath:{value:path,configurable:true},
+    gaitTimeAt:{value:timeAt,configurable:true},
+  });
+  return pose;
+}
+
+export function carryGaitRoute(source,pose) {
+  if(!source.gaitPath)return pose;
+  pose.gaitCycle=source.gaitCycle;
+  pose.time=source.time;
+  return gaitRoute(pose,source.gaitPath,source.gaitTimeAt);
+}
+
+export function sampleLocomotion(path, t, {pace = null, phase = 0, adaptive = pace === null, keepGait = false} = {}) {
+  const root = path(t);
+  const speed = pathSpeed(path, t);
+  const idleYawAt = time => {
+    if (typeof path.idleYaw === 'function') return path.idleYaw(time);
+    const a = path(time - .35), b = path(time + .35);
+    return Math.hypot(b[0] - a[0], b[1] - a[1]) > .015
+      ? yawFor(b[0] - a[0], b[1] - a[1]) : 0;
+  };
+  const headingAt = time => {
+    // A 120 ms velocity window keeps pivots continuous through sharp routes.
+    const a = path(time - .060), b = path(time + .060);
+    const dx = b[0] - a[0], dz = b[1] - a[1];
+    const actual = Math.hypot(dx, dz) / .120;
+    const direction = yawFor(dx, dz);
+    if (actual >= .45) return direction;
+    const idle = idleYawAt(time);
+    return idle + shortestAngle(idle, direction) * ease(.04, .45, actual);
+  };
+
+  const yaw = headingAt(t);
+  const profile = adaptive ? cadenceProfile(path, pace) : null;
+  const timing = profile ? profile.timingAt(t) : gaitTiming(pace ?? speed);
+  const {pace: cadence, run, sprint, period, stance} = timing;
+  const timeAt = step => profile ? profile.timeAt(step) : step * period;
+  const clock = (profile ? profile.phaseAt(t) : t / period) + phase;
+  const phases = [fract(clock), fract(clock + .5)];
+  const withGait = pose => keepGait
+    ? gaitRoute({...pose,gaitCycle:clock},path,cycle=>timeAt(cycle-phase)) : pose;
+  const active = ease(.025, .70, speed);
+  const idle = active < 1 ? sampleIdle(root, idleYawAt(t), t) : null;
+  if (active === 0) {
+    return withGait({...idle, speed, acceleration: 0, turnRate: 0, period, stance, phases, planted: [true, true]});
+  }
+
+  const effort = clamp(speed / Math.max(adaptive ? .9 : .05, cadence));
+  const drive = ease(.9, 2.7, speed) * run;
+  const footPitch = [], footYaw = [], planted = [], footStance = [];
+
+  function stepContact(step, side) {
+    const touch = timeAt(step);
+    const at = path(touch), yaw = headingAt(touch), speed = pathSpeed(path, touch);
+    const style = profile ? profile.timingAt(touch) : timing;
+    const drive = ease(.9, 2.7, speed) * style.run;
+    // A sprint releases before the advancing hip has to reach back for the boot.
+    // Bring the next contact closer as pace rises to avoid a hard reaching step.
+    const loadAlong = lerp(.50, .43, drive);
+    let stance = style.stance - .060 * drive * style.sprint;
+    let fore = speed * style.period * stance * loadAlong;
+    let lateral = lerp(.111, .098, drive), turnOffset = 0, anchorYaw = yaw, center = at;
+    if (profile) {
+      // The inside leg spends longer in contact on a curve. Braking shifts
+      // the plant forward and widens the base for changes of direction.
+      const turning = shortestAngle(headingAt(touch - .08), headingAt(touch + .08));
+      const curve = ease(.02, .25, Math.abs(turning)) * ease(.6, 3, speed);
+      const outside = Math.sign(turning) * side;
+      const acceleration = (pathSpeed(path, touch + .10) - pathSpeed(path, touch - .10)) / .20;
+      const brake = ease(1.2, 5.5, -acceleration) * ease(.75, 2.8, speed);
+      const push = ease(1.3, 6, acceleration) * (1 - ease(3.5, 6.4, speed));
+      stance += .058 * brake + (outside < 0 ? .042 : -.012) * curve;
+      // The first drive step releases as the runner gains speed. A walking
+      // contact inherited from rest would pin the trailing ankle too long.
+      const releaseSpeed = pathSpeed(path, timeAt(step + stance));
+      const launch = ease(.65, 2.6, releaseSpeed - speed) * (1 - ease(.35, 2.2, speed));
+      stance -= .205 * launch;
+      // Set the boot along the actual path of the hips. A turn can otherwise
+      // carry them across a stationary foot placed along the old heading.
+      const releaseAt = fraction => path(timeAt(step + fraction));
+      let release = releaseAt(stance);
+      if (Math.hypot(release[0] - at[0], release[1] - at[1]) > .86) {
+        let near = 0, far = stance;
+        for (let i = 0; i < 8; i++) {
+          const mid = (near + far) * .5;
+          const point = releaseAt(mid);
+          if (Math.hypot(point[0] - at[0], point[1] - at[1]) > .86) far = mid;
+          else near = mid;
+        }
+        stance = near;
+        release = releaseAt(stance);
+      }
+      const dx = release[0] - at[0], dz = release[1] - at[1];
+      center = [lerp(at[0], release[0], loadAlong), lerp(at[1], release[1], loadAlong)];
+      anchorYaw = yaw + shortestAngle(yaw, yawFor(dx, dz)) * ease(.08, .55, Math.hypot(dx, dz)) * .66;
+      fore = .076 * brake - .09 * push;
+      lateral += .035 * brake + (outside > 0 ? .052 : -.021) * curve;
+      turnOffset = turning * .25;
+    }
+    const anchor = localPoint(center, anchorYaw, fore, GROUND_FOOT, side * lateral);
+    const heading = yaw - side * lerp(.115, .052, drive) + turnOffset;
+    const landingPitch = -lerp(.15, .06 * (1 - style.sprint), drive) * clamp(speed / style.pace);
+    return {anchor, heading, landingPitch, lateral: side * lateral, stance};
+  }
+
+  const feet = phases.map((supportPhase, index) => {
+    const offset = phase + index * .5;
+    const step = Math.floor(clock + index * .5) - offset;
+    const side = index === 0 ? 1 : -1;
+    const from = stepContact(step, side);
+    const {anchor, heading: fromHeading, landingPitch: heelPitch, lateral} = from;
+    const liftAt = timeAt(step + from.stance);
+    const liftSpeed = pathSpeed(path, liftAt);
+    const liftStyle = profile ? profile.timingAt(liftAt) : timing;
+    const pushPitch = lerp(.30, .42, ease(.9, 2.7, liftSpeed) * liftStyle.run)
+      * (.55 + .45 * clamp(liftSpeed / liftStyle.pace));
+
+    footStance.push(from.stance);
+    planted.push(supportPhase <= from.stance);
+    if (supportPhase <= from.stance) {
+      const load = supportPhase / from.stance;
+      const landing = heelPitch * (1 - ease(0, .20, load));
+      const push = pushPitch * ease(.62, 1, load);
+      const pitch = landing + push;
+      const pivotForward = load < .3 ? -.055 : .18;
+      const pivotHeight = load < .3 ? -.082 : -.06;
+      footYaw.push(shortestAngle(yaw, fromHeading));
+      footPitch.push(pitch);
+      return rollBoot(anchor, yaw, fromHeading, pitch, pivotForward, pivotHeight);
+    }
+
+    const to = stepContact(step + 1, side);
+    const {anchor: nextAnchor, heading: toHeading, landingPitch: nextPitch} = to;
+    const swingTime = timeAt(step + 1) - liftAt;
+    const elapsed = t - liftAt;
+    const swing = clamp(elapsed / swingTime);
+    const swingYaw = fromHeading + shortestAngle(fromHeading, toHeading) * ease(0, 1, swing);
+    footYaw.push(shortestAngle(yaw, swingYaw));
+    const release = rollBoot(anchor, yaw, fromHeading, pushPitch, .18, -.06);
+    const landing = rollBoot(nextAnchor, yaw, toHeading, nextPitch, -.055, -.082);
+    // A lifted leg finishes its current step while the body brakes. Changing
+    // clips halfway through recovery would send the foot back toward takeoff.
+    const swingStyle = profile ? liftStyle : timing;
+    const swingDrive = profile ? ease(.9, 2.7, liftSpeed) * liftStyle.run : drive;
+    const swingEffort = profile ? clamp(liftSpeed / Math.max(.9, liftStyle.pace)) : effort;
+    const source = swingSample(index, swing, swingStyle.run, swingStyle.sprint);
+    const sourceWindow = Math.sin(Math.PI * swing) ** 2;
+    const pitch = lerp(pushPitch, nextPitch, ease(0, 1, swing));
+    footPitch.push(pitch + source.pitch * sourceWindow * lerp(.55, .78, swingDrive));
+
+    const walk = vecLerp(release, landing, ease(0, 1, swing));
+    walk[1] += sourceWindow * (.095 + .28 * source.lift) * swingEffort;
+    if (swingDrive === 0) return walk;
+
+    // The swing passes under the hip, then the knee drives the next landing.
+    // World-space joins have zero ankle velocity at lift-off and touchdown.
+    const phases = [.31, lerp(.68, .69, swingStyle.sprint)];
+    const firstAt = liftAt + swingTime * phases[0], secondAt = liftAt + swingTime * phases[1];
+    const firstYaw = headingAt(firstAt), secondYaw = headingAt(secondAt);
+    const tuck = swingSample(index, phases[0], swingStyle.run, swingStyle.sprint);
+    const first = localPoint(path(firstAt), firstYaw, lerp(-.285, -.21, swingStyle.sprint),
+      lerp(.34, .40, swingStyle.sprint) + tuck.lift * .056, lateral);
+    const second = localPoint(path(secondAt), secondYaw, lerp(.17, .14, swingStyle.sprint),
+      lerp(.285, .36, swingStyle.sprint), to.lateral);
+    const firstVelocity = pathVelocity(path, firstAt);
+    firstVelocity[0] += Math.sin(firstYaw) * lerp(1.14, .99, swingStyle.sprint) / swingTime;
+    firstVelocity[2] += Math.cos(firstYaw) * lerp(1.14, .99, swingStyle.sprint) / swingTime;
+    const secondVelocity = pathVelocity(path, secondAt);
+    secondVelocity[1] = -.62 / swingTime;
+    const stop = [0, 0, 0];
+    let moving;
+    if (swing < phases[0]) {
+      moving = curve3(release, first, stop, firstVelocity, elapsed, swingTime * phases[0]);
+    } else if (swing < phases[1]) {
+      moving = curve3(first, second, firstVelocity, secondVelocity,
+        elapsed - swingTime * phases[0], swingTime * (phases[1] - phases[0]));
+    } else {
+      moving = curve3(second, landing, secondVelocity, stop,
+        elapsed - swingTime * phases[1], swingTime * (1 - phases[1]));
+    }
+    return vecLerp(walk, moving, swingDrive);
+  });
+
+  // A short upper-body lead keeps the arm behind the same-side foot at contact.
+  const motion = gaitAt(clock - .065 * run, run, sprint);
+  const past = path(t - .12), future = path(t + .12);
+  const acceleration = (Math.hypot(future[0] - root[0], future[1] - root[1])
+    - Math.hypot(root[0] - past[0], root[1] - past[1])) / (.12 ** 2);
+  const turnRate = shortestAngle(headingAt(t - .06), headingAt(t + .06)) / .12;
+  const brake = ease(1.1, 5.2, -acceleration) * ease(.65, 2.8, speed);
+  const push = ease(1.4, 5.5, acceleration) * ease(.45, 2.7, speed) * (1 - ease(4.3, 6.5, speed));
+  const theta = clock * Math.PI * 2;
+  const accelerationLean = clamp(acceleration * .012, -.065, .075) + .052 * push;
+  const banking = clamp(-Math.atan2(turnRate * speed, 9.81) * .54, -.21, .21);
+  const steer = clamp(turnRate * .07, -.20, .20) * ease(.55, 2.8, speed);
+  // Each step loads the pelvis first, then the spine and rib cage yield and
+  // extend in succession.
+  const stepLoad = 2 * theta;
+  const loadHip = Math.cos(stepLoad - .43) * lerp(.005, .009 + .002 * sprint, drive);
+  const loadSpine = Math.cos(stepLoad - .87) * lerp(.010, .017 + .002 * sprint, drive);
+  const loadChest = Math.cos(stepLoad - 1.32) * lerp(.016, .041 + .015 * sprint, drive);
+  const transfer = Math.sin(theta - .38) * lerp(.010, .022, drive);
+  const upcoming = shortestAngle(headingAt(t + .01), headingAt(t + .20));
+  const turnLead = .125 * Math.tanh(upcoming * 3.4) * ease(.65, 3.4, speed);
+  const turnBank = -turnLead * .36;
+  const steadyLean = lerp(.027, .195 + .054 * sprint, drive) + motion.hip * .19 + accelerationLean;
+  const lean = steadyLean + loadHip + .025 * push;
+  const roll = motion.body[2] * lerp(.42, .36, drive) + banking + transfer * .52;
+  const pelvisYaw = motion.body[1] * lerp(.90, .58, drive) - motion.torso[1] * .63 * drive + steer * .25;
+  const spinePitch = motion.torso[0] * .19 + .05 * brake + loadSpine + .041 * push;
+  const chestPitch = motion.torso[0] * .14 + .035 * brake + loadChest + .036 * push;
+  const hip = localPoint(root, yaw, -.047 * brake,
+    lerp(.973, .944, drive) + motion.hip * lerp(.67, .48, drive) - .057 * brake - .018 * push,
+    -motion.sway * .72 + banking * .13);
+  // The front hand turns slightly inward as the other hand relaxes behind the hip.
+  const forearmBeat = [Math.sin(theta - .72), -Math.sin(theta - .72)];
+  const gait = fitPelvisToFeet({
+    hip, yaw, feet, footPitch, footYaw, lean, roll, pelvisYaw, spinePitch, chestPitch,
+    spineYaw: motion.torso[1] * lerp(.34, .46, drive) + steer * .28 + turnLead * .40,
+    chestYaw: motion.torso[1] * lerp(.58, .81, drive) + steer * .50 + turnLead * .60,
+    spineRoll: motion.torso[2] * .19 - banking * .30 - transfer * .70 + turnBank * .45,
+    chestRoll: motion.torso[2] * .38 - banking * .24 - transfer * .88 + turnBank * .55,
+    headPitch: clamp(motion.head[0] * .47 - steadyLean * .82
+      - .83 * (loadHip + loadSpine + loadChest) - .083 * push, -.43, .22),
+    headYaw: motion.head[1] * .46 + clamp(steer * 1.20, -.25, .25) - .68 * turnLead,
+    headRoll: motion.head[2] * .26 - banking * .30 + .82 * transfer - .70 * turnBank,
+    armRotations: motion.arms.map((arm, index) => {
+      const side = index === 0 ? -1 : 1;
+      const outside = clamp(side * banking / .21);
+      return [
+        arm[0] * lerp(.88, 1.08, drive) + .05 * drive - .16 * brake,
+        arm[1] * .86,
+        arm[2] * .82 + side * (.022 + .14 * outside + .065 * brake),
+      ];
+    }),
+    elbowAngles: motion.elbows,
+    wristPitch: forearmBeat.map(beat => -.065 + lerp(.028, .078, drive) * beat - .04 * brake),
+    wristYaw: forearmBeat.map((beat, index) => (index === 0 ? -1 : 1) *
+      (lerp(.67, .57, drive) + beat * lerp(.06, .12, drive) - .08 * brake)),
+    wristRoll: forearmBeat.map((beat, index) => (index === 0 ? 1 : -1) * (.036 + .056 * beat)),
+    handGrip: forearmBeat.map(beat => lerp(.21, .43, drive) + beat * (.024 + .063 * drive) - .09 * brake),
+    handSpread: forearmBeat.map(beat => lerp(.09, .06, drive) + .03 * (1 - beat) + .10 * brake),
+    grip: lerp(.21, .43, drive),
+    animationSource: motion.source,
+    armPhase: theta - Math.PI / 2, armSwing: lerp(.30, .64, drive),
+    speed, acceleration, turnRate, period, stance, footStance, phases, planted, time: t,
+    load: Math.exp(5 * (Math.cos(theta * 2 - .55) - 1)),
+    action: speed > 6 ? '스프린트' : speed > 2.05 ? '달리기' : '걷기',
+  }, lerp(.876, .871, drive), lerp(.018, .036, drive));
+
+  if (active === 1) return withGait(gait);
+  const blended = blendPose(idle, gait, active);
+  return withGait({...blended, speed, acceleration, turnRate, period, stance, footStance, phases, planted});
+}
+
+
+// Slide sequencing follows FIFA's Paredes example: watch the ball, load the
+// supporting foot, then reach with the other leg and absorb the follow-through.
+function recoveryStep(from, to, progress, lift) {
+  const foot = vecLerp(from, to, progress);
+  foot[1] += lift * 4 * progress * (1 - progress);
+  return foot;
+}
+
+// The planted boot and palm share fixed world targets while the hips pass over
+// them. Only the trailing boot moves when the player pushes up into standing.
+// Account for the depth of the skinned palm and curled fingertips below the
+// wrist target. Fade the correction as the support hand lifts from the turf.
+function fitGroundPalmClearance(pose, lifts) {
+  if (!pose.handTargets || !pose.handGroundWeight) return pose;
+  pose.handTargets = pose.handTargets.map(([x, y, z], i) => {
+    const weight = pose.handGroundWeight[i] || 0;
+    return [x, y + lifts[i] * weight * (2 - weight), z];
+  });
+  return pose;
+}
+
+// Drive an unweighted leg from its hip and knee angles. The ankle follows
+// those joints, instead of forcing the hip to reach a target on the turf.
+function releaseLeg(pose,index,weight,hipFlex,spread,kneeFlex,minAnkleY=0) {
+  if(weight<=0)return;
+  const side=index===0?-1:1;
+  const thigh=[side*Math.sin(spread),-Math.cos(spread)*Math.cos(hipFlex),Math.cos(spread)*Math.sin(hipFlex)];
+  const shin=[side*Math.sin(spread)*Math.cos(kneeFlex),
+    thigh[1]*Math.cos(kneeFlex)-Math.sin(hipFlex)*Math.sin(kneeFlex),
+    thigh[2]*Math.cos(kneeFlex)-Math.cos(hipFlex)*Math.sin(kneeFlex)];
+  const socket=[side*HIP_SIDE,HIP_DROP,0];
+  const knee=add3(socket,thigh.map(v=>v*.45));
+  const ankle=add3(knee,shin.map(v=>v*.43));
+  const world=point=>add3(pose.hip,rotate3(rotate3(point,
+    [pose.lean||0,pose.pelvisYaw||0,pose.roll||0]),[0,pose.yaw,0]));
+  const ankleTarget=world(ankle);
+  if(minAnkleY>0)ankleTarget[1]=-softMin(-ankleTarget[1],-minAnkleY,.018);
+  pose.feet[index]=vecLerp(pose.feet[index],ankleTarget,weight);
+  pose.kneeHints[index]=vecLerp(pose.kneeHints[index],world(knee),weight);
+}
+
+function riseFromTurf(base, root, yaw, time, elapsed, timing, options) {
+  const { gather, plant, stand } = timing;
+  const { supportHand, look, gesture, pain = 0 } = options;
+  const grounded = localPoint(root, yaw, .21, 0);
+  const standing = sampleIdle([grounded[0], grounded[2]], yaw, time);
+  standing.headYaw = look;
+  standing.gesture = gesture;
+  standing.gestureWeight = ease(stand - .24, stand + .24, elapsed);
+  standing.pain = pain;
+  standing.action = gesture === 'observe' ? '일어나 공을 찾기' : '일어나 주심 확인';
+
+  const kneel = sampleIdle(root, yaw, time);
+  kneel.hip[1] = .40;
+  kneel.lean = 1.18;
+  kneel.spinePitch = .15;
+  kneel.chestPitch = .10;
+  kneel.pelvisUnfold = .83;
+  kneel.headPitch = -.32;
+  kneel.roll = supportHand ? -.08 : .08;
+  kneel.feet = [standing.feet[0].slice(), localPoint(root, yaw, -.37, .112, -.16)];
+  kneel.looseBoot = [0, 1];
+  kneel.kneeHints = [
+    localPoint(root, yaw, .32, .33, .16),
+    localPoint(root, yaw, .035, .12, -.18),
+  ];
+  const side = supportHand ? -.27 : .28;
+  const plantedPalm = localPoint(root, yaw, .53, .038, side);
+  kneel.handTargets = [localPoint(root, yaw, .28, .39, .29), localPoint(root, yaw, .25, .39, -.28)];
+  kneel.handTargets[supportHand] = plantedPalm;
+  kneel.elbowHints = [localPoint(root, yaw, .40, .41, .46), localPoint(root, yaw, .40, .41, -.46)];
+  kneel.elbowHints[supportHand] = localPoint(root, yaw, .49, .31, side * 1.3);
+  kneel.handWeight = 1;
+  kneel.handGroundWeight = [0, 1].map(i => i === supportHand ? 1 : 0);
+  kneel.handGrip = [0, 1].map(i => i === supportHand ? .06 : .31);
+  kneel.handSpread = [0, 1].map(i => i === supportHand ? .35 : .08);
+  kneel.wristPitch = [-.10, -.10];
+  kneel.headYaw = look * .5;
+  kneel.pain = pain;
+  kneel.action = '손과 앞발을 짚고 무릎 세우기';
+
+  const gatherWeight = ease(gather, plant, elapsed);
+  const rise = ease(plant, stand, elapsed);
+  const front = ease(gather, plant - .09, elapsed);
+  const rear = ease(plant + .13, stand - .04, elapsed);
+  let pose = blendPose(base, kneel, gatherWeight);
+  if (rise > 0) pose = blendPose(pose, standing, rise);
+  const hipFirst=ease(gather,gather+.105,elapsed)*(1-ease(gather+.23,plant,elapsed));
+  pose.pelvisUnfold=(pose.pelvisUnfold||0)+.48*hipFirst;
+  pose.feet[0] = recoveryStep(base.feet[0], standing.feet[0], front, .075);
+  pose.feet[1] = rear > 0
+    ? recoveryStep(kneel.feet[1], standing.feet[1], rear, .095)
+    : recoveryStep(base.feet[1], kneel.feet[1], gatherWeight, .036);
+  pose.footPitch[0] = lerp(base.footPitch?.[0] || 0, 0, front);
+  pose.footPitch[1] = lerp(base.footPitch?.[1] || 0, 0, gatherWeight);
+  pose.footYaw[0] = lerp(base.footYaw?.[0] || 0, standing.footYaw[0], front);
+  pose.bootContact = [
+    Math.max(base.bootContact?.[0] || 0, front),
+    Math.max((base.bootContact?.[1] || 0) * (1 - gatherWeight), ease(.75, 1, rear)),
+  ];
+  pose.looseBoot = [lerp(base.looseBoot?.[0]??0,0,front),lerp(base.looseBoot?.[1]??0,1,gatherWeight)];
+  if (elapsed >= plant && rise < 1) {
+    // Release the hand as the load transfers from the palm to the front boot.
+    const release = ease(plant + .035, plant + .29, elapsed);
+    pose.handTargets[supportHand] = vecLerp(plantedPalm, handFK(standing, supportHand), release);
+    pose.handGroundWeight[supportHand] = 1 - release;
+    pose.handWeight = 1 - ease(plant + .11, stand - .08, elapsed);
+    pose.action = '앞발에 체중을 싣고 밀어 일어나기';
+  }
+  return pose;
+}
+
+export function sampleSlideTackle(contact, yaw, t, contactTime, { pitch = 0, reaction = 'careless' } = {}) {
+  const elapsed = t - contactTime;
+  const height = contact[1];
+  const toeFore = -BOOT_TOE * Math.cos(pitch);
+  const ankleY = height + BOOT_TOE * Math.sin(pitch);
+  const finalRoll = -1.15, finalLean = -.12;
+  const hipY = .277;
+  const lateral = -.24;
+  const hipOffset = rotate3([-.104, -.03, 0], [finalLean, 0, finalRoll]);
+  const dy = ankleY - (hipY + hipOffset[1]);
+  const dl = -(lateral - hipOffset[0]);
+  const reach = Math.sqrt(.865 ** 2 - dy ** 2 - dl ** 2);
+  const contactFore = toeFore - reach - hipOffset[2];
+  const origin = [contact[0], contact[2]];
+  const path = time => {
+    const u = time - contactTime;
+    const travel = u < 0 ? 4.4 * u : .56 * (1 - Math.exp(-u * 4.4 / .56));
+    const drift = lateral + .90 * (1 - smooth(-.8, -.04, u));
+    const point = localPoint(origin, yaw, contactFore + travel, 0, drift);
+    return [point[0], point[2]];
+  };
+  const run = sampleLocomotion(path, t, { pace: 4.4, phase: .08 });
+
+  const root = path(t);
+  const load = ease(-.58, -.31, elapsed);
+  const lower = ease(-.37, -.055, elapsed);
+  const extend = ease(-.35, -.015, elapsed);
+  const turn = ease(-.26, -.025, elapsed);
+  const retract = ease(.105, .48, elapsed);
+  const hipHeight = lerp(lerp(run.hip[1], .66, load), hipY, lower);
+  const leading = localPoint(
+    root, yaw,
+    lerp(.07, toeFore - contactFore, extend) - .28 * retract,
+    lerp(lerp(GROUND_FOOT, ankleY, smooth(-.25, 0, elapsed)), .117, retract),
+    lerp(.105, -lateral, extend) - .036 * retract,
+  );
+  const pushFoot = localPoint(path(contactTime - .31), yaw, .12, GROUND_FOOT, -.16);
+  const rearLift = .025 * ease(-.22, -.19, elapsed) * (1 - ease(-.18, 0, elapsed));
+  const trailing = localPoint(root, yaw, -.24 + .105 * retract, .115 + rearLift, -.20);
+  const support = ease(-.49, -.31, elapsed) * (1 - ease(-.22, -.18, elapsed));
+  const supportHandRoot = path(contactTime + Math.min(Math.max(elapsed, 0), .27));
+  const palmRoot = vecLerp(root, supportHandRoot, ease(.05, .27, elapsed));
+  const brace = ease(.02, .19, elapsed);
+  const palmOnTurf = ease(.025, .14, elapsed) * (1 - ease(.36, .52, elapsed));
+  const pose = {
+    hip: [root[0], hipHeight, root[1]], yaw,
+    feet: [leading, vecLerp(trailing, pushFoot, support)],
+    footPitch: [pitch * smooth(-.25, 0, elapsed) * (1 - retract), -.18 * lower * (1 - support)],
+    footYaw: [0, -.11 * support],
+    bootContact: [ease(-.055, -.012, elapsed) * (1 - ease(.035, .12, elapsed)), support],
+    looseBoot: [ease(.035,.19,elapsed),ease(-.229,.035,elapsed)],
+    lean: lerp(run.lean, finalLean, lower),
+    roll: finalRoll * turn + recoil(elapsed - .015, -.035, .20, .32),
+    spineRoll: .12 * turn,
+    chestRoll: .12 * turn,
+    spinePitch: .08 * lower + recoil(elapsed - .025, .085, .22, .36),
+    chestPitch: recoil(elapsed - .060, -.07, .24, .36),
+    armPose: 'slide', slide: lower, armPhase: run.armPhase, armSwing: .3, elbow: 1.1,
+    kneeHints: [
+      localPoint(root, yaw, .42, hipHeight + .21, .12),
+      localPoint(root, yaw, .63, lerp(.64, .18, ease(-.22, -.035, elapsed)), -.52),
+    ],
+    handTargets: [
+      localPoint(root, yaw, .16 + .10 * brace, hipHeight + .47 - .06 * brace, .35 - .40 * turn + .07 * brace),
+      localPoint(palmRoot, yaw, -.31, lerp(.115, .037, palmOnTurf), -.61),
+    ],
+    elbowHints: [
+      localPoint(root, yaw, -.045 + .08 * brace, hipHeight + .29, .43 - .36 * turn),
+      localPoint(root, yaw, -.38, hipHeight + .22 - .07 * brace, -.78),
+    ],
+    handWeight: smooth(.35, 1, lower),
+    handGroundWeight: [0, palmOnTurf],
+    handGrip: [.27 + .10 * brace, lerp(.30, .06, palmOnTurf)],
+    handSpread: [.10, .10 + .24 * palmOnTurf],
+    wristPitch: [-.12, -.10],
+    wristRoll: [.10, -.07],
+    wristYaw: [-.08, .07],
+    headPitch: .10 + recoil(elapsed - .09, .07, .28, .40),
+    headYaw: lerp(.08, .23, turn), headRoll: .14 * turn,
+    action: elapsed < -.31 ? '지지발을 디디고 체중 싣기' : elapsed < 0
+      ? '골반을 낮추고 공 쪽으로 다리 뻗기' : elapsed < .15 ? '태클 접촉' : '측면으로 미끄러지며 감속',
+  };
+  const rearFlex=1.50-.25*retract,rearBend=1.82+.18*retract;
+  releaseLeg(pose,1,ease(-.220,-.087,elapsed),rearFlex,.17,rearBend);
+  let result = blendPose(run, pose, ease(-.64, -.30, elapsed));
+  const clean = reaction === 'clean';
+  const timing = clean ? { gather: .35, plant: .81, stand: 1.49 }
+    : { gather: .49, plant: .99, stand: 1.76 };
+  if (elapsed > timing.gather) {
+    const settled = path(contactTime + .90);
+    result = riseFromTurf(result, settled, yaw, t, elapsed, timing,
+      { supportHand: 1, look: clean ? -.40 : .40, gesture: clean ? 'observe' : 'appeal' });
+    const gather=ease(timing.gather,timing.plant,elapsed);
+    const rearStep=1-ease(timing.plant+.14,timing.stand-.15,elapsed);
+    releaseLeg(result,1,rearStep,lerp(rearFlex,-.15,gather),lerp(.17,.06,gather),lerp(rearBend,1.45,gather),
+      .155*ease(timing.gather,timing.gather+.085,elapsed));
+    if (clean && elapsed > timing.stand) {
+      // Use the finished stance's ground root, independent of breathing or frame order.
+      const start = localPoint(settled, yaw, .21, 0);
+      const chasePath = time => {
+        const u = Math.max(0, time - contactTime - timing.stand);
+        const distance = 3.5 * (u - .25 * (1 - Math.exp(-u / .25)));
+        const point = localPoint([start[0], start[2]], yaw, distance, 0, -distance * .22);
+        return [point[0], point[2]];
+      };
+      const chase = sampleLocomotion(chasePath, t, { pace: 3.5, phase: .15 });
+      const move = ease(timing.stand, timing.stand + .36, elapsed);
+      result = blendPose(result, chase, move);
+      result.action = '일어나 공을 따라가기';
+    }
+  }
+  result.time = t;
+  return fitGroundPalmClearance(result, [0, .042]);
+}
+
+// The scripted contact point remains fixed. The reaction follows the run's
+// momentum: a recovery step for advantage, a brace for a forward fall, or
+// hip/shoulder rotation followed by a tucked leg for a harder side fall.
+export function sampleFoulReaction(origin, yaw, t, contactTime, type = 'careless') {
+  const elapsed = t - contactTime;
+  const runPath = time => {
+    const point = localPoint(origin, yaw, -.20 + (time - contactTime) * 4.8, 0);
+    return [point[0], point[2]];
+  };
+  const running = sampleLocomotion(runPath, t, { pace: 4.8, phase: .2 });
+
+  const stride = ease(-.30, -.03, elapsed);
+  const reaction = smooth(0, .084, elapsed);
+  const serious = type === 'serious';
+  const side = type === 'reckless' || serious;
+  const clean = type === 'clean';
+  const impactAt = serious ? .30 : clean ? .36 : .38;
+  const fall = ease(0, impactAt, elapsed);
+  const travel = u => -.20 + (u < 0 ? u * 4.8 : 1.15 * (1 - Math.exp(-u * 4.8 / 1.15)));
+  const turn = serious ? -1 : 1;
+  const braceHand = serious ? 1 : 0;
+  const curl = ease(.42, .88, elapsed);
+  const settle = ease(.88, 1.35, elapsed);
+  const drift = side ? turn * .16 * ease(.055, .48, elapsed) : 0;
+  const hip = localPoint(origin, yaw, travel(elapsed), 0, drift);
+  const root = [hip[0], hip[2]];
+  const near = vecLerp(
+    localPoint(origin, yaw, -.20 + Math.min(0, elapsed) * 4.8 + .18, .10, .13),
+    localPoint(origin, yaw, 0, .10, .13),
+    stride,
+  );
+  const released = smooth(.035, .27, elapsed);
+  const nearEnd = localPoint(root, yaw, -.24 + .17 * curl, .12 + .045 * curl, .13 + turn * .06 * curl);
+  for (let i = 0; i < 3; i++) near[i] = lerp(near[i], nearEnd[i], released);
+  near[1] += (clean ? .19 : .15) * Math.sin(fall * Math.PI);
+  const far = localPoint(root, yaw, lerp(-.25, -.58 + (side ? .24 * curl : 0), fall),
+    lerp(.14, .108 + (side ? .047 * curl : 0), fall), -.13 - .045 * curl * turn);
+  const hipHeight = lerp(.88, side ? .265 : .30, fall) + recoil(elapsed - impactAt, .027, .20, .34);
+  const pose = {
+    hip: [root[0], hipHeight, root[1]], yaw,
+    feet: [near, far], footPitch: [0, 0], footYaw: [0, 0],
+    bootContact: [stride * (1 - ease(.01, .08, elapsed)), 0],
+    looseBoot: [ease(.005,.19,elapsed),ease(-.045,.155,elapsed)],
+    lean: .07 + reaction * (side ? .32 : .31) + fall * (side ? -.12 : .92),
+    roll: side ? turn * (fall * (serious ? 1.38 : 1.24) + .19 * curl - .12 * settle) : .07 * fall,
+    spinePitch: fall * (side?.29:.10) + recoil(elapsed - .028, .10, .22, .34) + recoil(elapsed - impactAt, .06, .22, .36),
+    chestPitch: fall * (side?.06:-.03) + recoil(elapsed - .065, -.075, .24, .36),
+    headPitch: -.18 * fall + recoil(elapsed - .095, .08, .26, .40) + (side ? .31 * curl : 0),
+    headYaw: side ? .23 * turn * fall : 0,
+    headRoll: recoil(elapsed - .08, side ? .08 : .04, .24, .36),
+    armSwing: .2, elbow: .8,
+    pain: reaction * (serious ? 1 : side ? .75 : clean ? .17 : .35),
+    grip: 0, time: t, fall, reactionType: type,
+    action: elapsed < 0 ? '접촉 전 디딤' : elapsed < .09 ? '접촉 / 즉각 균형 반응'
+      : side ? '팔을 짚고 옆구리로 충격 분산' : '손과 굽힌 팔로 충격 받기',
+  };
+  pose.kneeHints = [0, 1].map(i => vecLerp(
+    localPoint(root, yaw, .75, .72, i === 0 ? .13 : -.13),
+    localPoint(root, yaw, .10 + .14 * curl, .32 + .045 * curl,
+      (i === 0 ? 1 : -1)*(side?.42:.28)),
+    smooth(.09, .36, elapsed),
+  ));
+  if(side){
+    const release=serious?ease(.056,.24,elapsed):ease(.09,.31,elapsed);
+    releaseLeg(pose,0,release,(serious?.466:.60)+.38*curl,serious?.09:-.12,1.10+.48*curl);
+    releaseLeg(pose,1,release,(serious?.541:.63)+.33*curl,serious?.09:.15,serious?1.68:1.44);
+  }else if(type!=='advantage'){
+    pose.pelvisUnfold=.24*fall;
+  }
+  const palmSlide = ease(impactAt - .07, impactAt + .16, elapsed);
+  const palmDrift = side ? turn * .16 * ease(.055, .48, impactAt + .045) : 0;
+  const fixedPalm = localPoint(origin, yaw, travel(impactAt + .045), 0, palmDrift);
+  const palmRoot = vecLerp(root, [fixedPalm[0], fixedPalm[2]], palmSlide);
+  const nearGround = ease(impactAt - .14, impactAt - .025, elapsed);
+  const farGround = ease(impactAt - .10, impactAt + .012, elapsed);
+  pose.handTargets = [
+    localPoint(palmRoot, yaw, .58, lerp(.17, .037, nearGround), .23),
+    localPoint(palmRoot, yaw, .56, lerp(.19, .041, farGround), -.24),
+  ];
+  pose.handGroundWeight = [nearGround, farGround];
+  if (side) {
+    const sideOfFall = braceHand === 0 ? 1 : -1;
+    pose.handTargets[braceHand] = localPoint(palmRoot, yaw, .30, lerp(.15, .040, nearGround), .34 * sideOfFall);
+    pose.handTargets[1 - braceHand] = localPoint(root, yaw, .17, .30, -.13 * sideOfFall);
+    pose.handGroundWeight = [0, 1].map(i => i === braceHand ? nearGround : 0);
+  }
+  pose.elbowHints = [localPoint(root, yaw, .32, .44, .40), localPoint(root, yaw, .32, .39, -.40)];
+  pose.handWeight = smooth(.045, .27, elapsed);
+  pose.handGrip = pose.handGroundWeight.map(w => lerp(.24, .06, w));
+  pose.handSpread = pose.handGroundWeight.map(w => .10 + .26 * w);
+  pose.wristPitch = [-.12, -.10];
+  pose.wristYaw = [-.08, .08];
+  let state = blendPose(running, pose, stride);
+  if(side){
+    const windup=ease(.015,.108,elapsed);
+    const reach=[-1.05,braceHand===0?1.4:-1.4,0];
+    state.armRotations[braceHand]=vecLerp(state.armRotations[braceHand],reach,windup);
+  }
+
+  if (type === 'advantage') {
+    const recoveringPath = time => {
+      const u = time - contactTime;
+      const distance = u < 0 ? 4.8 * u : 4.4 * u + .12 * (1 - Math.exp(-u / .30));
+      const point = localPoint(origin, yaw, -.20 + distance, 0);
+      return [point[0], point[2]];
+    };
+    const recover = sampleLocomotion(recoveringPath, t, { pace: 4.4, phase: .2 });
+    const balance = ease(0, .11, elapsed) * (1 - ease(.16, .53, elapsed));
+    recover.hip[1] -= .087 * balance;
+    recover.lean += .24 * balance;
+    recover.roll += .13 * balance;
+    recover.chestYaw -= .18 * balance;
+    recover.armRotations = resolveArms(recover).arms.map((arm, i) => [
+      arm[0] - .34 * balance, arm[1], arm[2] + (i === 0 ? -.41 : .40) * balance,
+    ]);
+    recover.action = elapsed < .53 ? '회복 발걸음으로 상체 균형 잡기' : '공격을 계속 이어가기';
+    const runningArms = resolveArms(running);
+    // Keep the contact step, but counterbalance with both arms without reaching for the turf.
+    const stumble = {
+      ...state,
+      handTargets: undefined, elbowHints: undefined, handWeight: 0, handGroundWeight: [0, 0],
+      armRotations: runningArms.arms.map((arm, i) => [
+        arm[0] - .29 * balance, arm[1], arm[2] + (i === 0 ? -.35 : .35) * balance,
+      ]),
+      elbowAngles: runningArms.elbows,
+      handGrip: [lerp(.38, .22, balance), lerp(.38, .24, balance)],
+      handSpread: [.06 + .10 * balance, .06 + .10 * balance],
+    };
+    return fitKickReach(blendPose(stumble, recover, ease(0, .19, elapsed)));
+  }
+
+  if (side && elapsed > .42) {
+    state.action = '옆으로 몸을 돌려 다리 보호';
+    state.handGroundWeight = [0, 1].map(i => i === braceHand ? 1 - curl : 0);
+    state.handTargets = [
+      vecLerp(pose.handTargets[0], localPoint(root, yaw, -.07, .20, turn * .18), curl),
+      vecLerp(pose.handTargets[1], localPoint(root, yaw, -.22, .18, turn * .04), curl),
+    ];
+    state.elbowHints = [
+      vecLerp(pose.elbowHints[0], localPoint(root, yaw, .05, .36, serious?.13:turn*.43), curl),
+      vecLerp(pose.elbowHints[1], localPoint(root, yaw, .15, .33, turn * .35), curl),
+    ];
+    state.handGrip = [0, 1].map(i => lerp(i === braceHand ? .06 : .24, i === braceHand ? .31 : .51, curl));
+    state.handSpread = [0, 1].map(i => lerp(i === braceHand ? .36 : .10, .05, curl));
+    state.wristPitch = [-.12 - .16 * curl, -.10 - .14 * curl];
+    state.wristRoll = [.09 * curl, -.09 * curl];
+  }
+  if (!side) {
+    const timing = clean ? { gather: .49, plant: .93, stand: 1.60 }
+      : { gather: .68, plant: 1.16, stand: 1.93 };
+    if (elapsed > timing.gather) {
+      const settled = localPoint(origin, yaw, travel(.90), 0);
+      state = riseFromTurf(state, [settled[0], settled[2]], yaw, t, elapsed, timing,
+        { supportHand: 0, look: clean ? -.26 : .40, gesture: clean ? 'observe' : 'appeal', pain: clean ? 0 : .12 });
+    }
+  }
+  const clearance = side ? (serious ? [0, .093] : [.087, 0]) : [.043, .031];
+  return fitKickReach(fitGroundPalmClearance(state, clearance));
+}
+
+export function sampleBallFlightState(start,end,elapsed,duration,{loft=false,kind='pass',drag,magnus}={}) {
+ return passTrack(start,end,duration,{loft,kind,drag,magnus}).at(elapsed);
+}
+export function sampleBallFlight(start,end,elapsed,duration,options) {
+ return sampleBallFlightState(start,end,elapsed,duration,options).position;
 }
 const quatMultiply=(a,b)=>[a[3]*b[0]+a[0]*b[3]+a[1]*b[2]-a[2]*b[1],a[3]*b[1]-a[0]*b[2]+a[1]*b[3]+a[2]*b[0],a[3]*b[2]+a[0]*b[1]-a[1]*b[0]+a[2]*b[3],a[3]*b[3]-a[0]*b[0]-a[1]*b[1]-a[2]*b[2]];
 export class BallRotationTrack {
- constructor(sample,{step=1/120,airSpin=10}={}){this.sample=sample;this.step=step;this.airSpin=airSpin;this.frames=[[0,0,0,1]];this.last=sample(0);}
- increment(q,a,b,dt){const dx=b[0]-a[0],dz=b[2]-a[2],distance=Math.hypot(dx,dz);if(distance<1e-10)return q.slice();const airborne=(a[1]+b[1])*.5>BALL_RADIUS+.035,angle=airborne?this.airSpin*dt:distance/BALL_RADIUS,s=Math.sin(angle/2);return quatMultiply([dz/distance*s,0,-dx/distance*s,Math.cos(angle/2)],q);}
- at(time){const t=Math.max(0,time),index=Math.floor(t/this.step);while(this.frames.length<=index){const n=this.frames.length,p=this.sample(n*this.step);this.frames.push(this.increment(this.frames[n-1],this.last,p,this.step));this.last=p;}const q=this.frames[index],a=this.sample(index*this.step),b=this.sample(t);return this.increment(q,a,b,t-index*this.step);}
+ constructor(sample,{step=1/120,airSpin=10}={}){
+   this.sample=sample;
+   this.step=step;
+   this.airSpin=airSpin;
+   this.frames=[[0,0,0,1]];
+   this.samples=[sample(0)];
+ }
+ increment(q,a,b,dt){
+   const from=a.position||a,to=b.position||b;
+   let axis,angle;
+   if(a.spin||b.spin){
+     const spin=a.spin&&b.spin?vecLerp(a.spin,b.spin,.5):(a.spin||b.spin),rate=Math.hypot(...spin);
+     if(rate<1e-10)return q.slice();
+     axis=spin.map(v=>v/rate);angle=rate*dt;
+   }else{
+     const dx=to[0]-from[0],dz=to[2]-from[2],distance=Math.hypot(dx,dz);
+     if(distance<1e-10)return q.slice();
+     axis=[dz/distance,0,-dx/distance];
+     angle=(from[1]+to[1])*.5>BALL_RADIUS+.035?this.airSpin*dt:distance/BALL_RADIUS;
+   }
+   const sin=Math.sin(angle*.5);
+   return quatMultiply([...axis.map(v=>v*sin),Math.cos(angle*.5)],q);
+ }
+ at(time){
+   const t=Math.max(0,time),index=Math.floor(t/this.step);
+   while(this.frames.length<=index){
+     const n=this.frames.length,next=this.sample(n*this.step);
+     this.frames.push(this.increment(this.frames[n-1],this.samples[n-1],next,this.step));
+     this.samples.push(next);
+   }
+   const partial=t-index*this.step,q=this.frames[index];
+   return partial<1e-10?q.slice():this.increment(q,this.samples[index],this.sample(t),partial);
+ }
 }
 export function kickBallPosition(origin,yaw){return localPoint(origin,yaw,.66,BALL_RADIUS,.105);}
 // Move the centre of mass through the kick; only the support boot plants.
@@ -161,69 +858,376 @@ export function kickBallPosition(origin,yaw){return localPoint(origin,yaw,.66,BA
 const curve3=(a,b,va,vb,elapsed,duration)=>a.map((v,i)=>hermite(v,b[i],va[i]*duration,vb[i]*duration,clamp(elapsed/duration)));
 const pathVelocity=(path,t)=>{const a=path(t-.001),b=path(t+.001);return [(b[0]-a[0])/.002,0,(b[1]-a[1])/.002];};
 export function fitKickReach(pose){
- const x=pose.lean||0,y=pose.pelvisYaw||0,z=pose.roll||0;
- for(let i=0;i<2;i++){
-   // Hip attachment transformed by the same XYZ rotation as the rendered rig.
-   const px=(i===0?-.104:.104),py=-.03,rzx=px*Math.cos(z)-py*Math.sin(z),rzy=px*Math.sin(z)+py*Math.cos(z),ryx=rzx*Math.cos(y),ryz=-rzx*Math.sin(y),ry=rzy*Math.cos(x)-ryz*Math.sin(x),rf=rzy*Math.sin(x)+ryz*Math.cos(x);
-   const hx=pose.hip[0]+ryx*Math.cos(pose.yaw)+rf*Math.sin(pose.yaw),hz=pose.hip[2]-ryx*Math.sin(pose.yaw)+rf*Math.cos(pose.yaw),foot=pose.feet[i],horizontal=(foot[0]-hx)**2+(foot[2]-hz)**2;
-   pose.hip[1]=softMin(pose.hip[1],foot[1]-ry+Math.sqrt(Math.max(.02,.859**2-horizontal)),.016);
- }
- return pose;
+ return fitPelvisToFeet(pose,.859,.016);
 }
-export function sampleKick(origin,yaw,t,contactTime=0,{power=1,receiving=false,technique='drive',path=null,phase=.2,pace=receiving?2.6:3.6}={}){
- const u=t-contactTime,travel=path||linearPath(origin[0]-Math.sin(yaw)*pace*contactTime,origin[1]-Math.cos(yaw)*pace*contactTime,Math.sin(yaw)*pace,Math.cos(yaw)*pace),root=travel(t),base=sampleLocomotion(travel,t,{phase,pace}),period=sampleLocomotion(travel,contactTime,{phase,pace}).period||.7;
- // Synchronise the approach stride to the support boot's touchdown. Pulling a
- // mid-swing boot to the ground in 80 ms was the old visible hitch.
- const plantAt=contactTime-.035,cycle=Math.round(plantAt/period+phase+.5),matchedPhase=cycle-.5-plantAt/period,gaitWeight=ease(-.80,-.42,u)*(1-ease(.34,.82,u)),matched=sampleLocomotion(travel,t,{phase:matchedPhase,pace}),run=blendPose(base,matched,gaitWeight);
- const inside=!receiving&&technique==='inside',loft=!receiving&&technique==='loft',weight=ease(-.46,-.28,u)*(1-ease(.22,.68,u)),supportWeight=ease(-.12,-.035,u)*(1-ease(.10,.27,u)),ball=kickBallPosition(origin,yaw),contactOffset=inside?[.052,0,.10]:[0,0,BOOT_TOE],impactPitch=receiving?0:loft?-.20:inside?.035:.12,impactYaw=inside?-1.03:0;
- // Open the hip for the inside surface; a driven kick presents the laces.
- // Rotate the actual mesh contact point, then solve the ankle around that point.
- const ox=contactOffset[0]*Math.cos(impactYaw)+contactOffset[2]*Math.sin(impactYaw),oz=-contactOffset[0]*Math.sin(impactYaw)+contactOffset[2]*Math.cos(impactYaw),oy=-oz*Math.sin(impactPitch),of=oz*Math.cos(impactPitch),vertical=loft?-.065:0,reach=Math.sqrt(BALL_RADIUS**2-vertical**2),hit=localPoint(origin,yaw,.66-reach-of,BALL_RADIUS+vertical-oy,.105+ox);
- const backTime=-.19,followTime=.13,back=localPoint(travel(contactTime+backTime),yaw,receiving?.12:inside?-.26:-.36,receiving?.16:inside?.24:.32,inside?.19:.105),end=localPoint(travel(contactTime+followTime),yaw,receiving?.17:inside?.61:.76,receiving?.15:(loft?.57:inside?.30:.48)*power,inside?.04:.105),impactVelocity=[Math.sin(yaw)*(receiving?pace:7.8*power),receiving?0:loft?2.5*power:.8*power,Math.cos(yaw)*(receiving?pace:7.8*power)],backVelocity=pathVelocity(travel,contactTime+backTime),endVelocity=pathVelocity(travel,contactTime+followTime);
- let foot;
- if(u<backTime)foot=localPoint(root,yaw,receiving?.12:lerp(-.08,inside?-.26:-.36,smooth(-.40,backTime,u)),receiving?.16:lerp(.44,inside?.24:.32,smooth(-.40,backTime,u)),inside?.19:.105);
- else if(u<0)foot=curve3(back,hit,backVelocity,impactVelocity,u-backTime,-backTime);
- else if(u<followTime)foot=curve3(hit,end,impactVelocity,endVelocity,u,followTime);
- else {const recoveryAt=.48,after=sampleLocomotion(travel,contactTime+recoveryAt,{phase:matchedPhase,pace}),a=sampleLocomotion(travel,contactTime+recoveryAt-.001,{phase:matchedPhase,pace}).feet[0],b=sampleLocomotion(travel,contactTime+recoveryAt+.001,{phase:matchedPhase,pace}).feet[0],velocity=b.map((v,i)=>(v-a[i])/.002);foot=u<recoveryAt?curve3(end,after.feet[0],endVelocity,velocity,u-followTime,recoveryAt-followTime):matched.feet[0];}
- const pose={...run,feet:run.feet.map(f=>f.slice()),footPitch:run.footPitch.slice(),footYaw:run.footYaw.slice(),hip:run.hip.slice(),contactOffset,technique};
- pose.feet[0]=vecLerp(run.feet[0],foot,weight);pose.feet[1]=vecLerp(run.feet[1],localPoint(origin,yaw,.27,GROUND_FOOT,-.14),supportWeight);
- const load=ease(-.44,-.14,u)*(1-ease(-.08,.12,u)),push=ease(-.02,.10,u)*(1-ease(.12,.30,u)),shift=localPoint(root,yaw,0,0,-.035*load),bounce=recoil(u-.018,receiving?.012:.055,.22,.32);
- pose.hip[0]=lerp(run.hip[0],shift[0],weight);pose.hip[2]=lerp(run.hip[2],shift[2],weight);pose.hip[1]=lerp(run.hip[1],.90-.036*load+.027*push+bounce*.12,weight);
- const turn=Math.atan2(Math.sin(yaw-run.yaw),Math.cos(yaw-run.yaw));pose.yaw=run.yaw+turn*weight;
- const presented=smooth(-.19,-.055,u)*(1-smooth(.045,.28,u));pose.footPitch[0]=lerp(run.footPitch[0],lerp(-.34,impactPitch,smooth(backTime,-.055,u))+(loft?.05:.16)*smooth(.045,.28,u),weight);pose.footPitch[1]*=1-supportWeight;pose.footYaw[0]=lerp(run.footYaw[0],impactYaw*presented,weight);pose.footYaw[1]=lerp(run.footYaw[1],yaw-run.yaw,supportWeight);
- pose.footPitch[0]=lerp(pose.footPitch[0],run.footPitch[0],ease(.13,.48,u));
- pose.lean=lerp(run.lean,receiving?.21:loft?lerp(-.055,.16,smooth(0,.18,u)):lerp(inside?.16:.17,inside?.24:.32,smooth(-.19,.13,u)),weight);pose.roll=lerp(run.roll,.035*Math.sin(smooth(-.28,.18,u)*Math.PI),weight);
- const wind=ease(-.46,-.19,u),pelvisRelease=ease(-.16,.055,u),spineRelease=ease(-.12,.095,u),chestRelease=ease(-.085,.14,u),strength=receiving?.35:inside?.70:power;
- pose.pelvisYaw=lerp(run.pelvisYaw,(-.18*wind+.34*pelvisRelease)*strength,weight);pose.spineYaw=lerp(run.spineYaw,(-.14*wind+.25*spineRelease)*strength,weight);pose.chestYaw=lerp(run.chestYaw,(-.28*wind+.48*chestRelease)*strength,weight);
- pose.spinePitch=lerp(run.spinePitch||0,-.075*load+bounce,weight);pose.chestPitch=lerp(run.chestPitch||0,-.025*load+recoil(u-.055,-.06,.25,.34),weight);
- pose.headPitch=lerp(run.headPitch,.08-pose.lean+recoil(u-.085,.045,.23,.34),weight);pose.headYaw=lerp(run.headYaw,-pose.pelvisYaw-pose.spineYaw-pose.chestYaw,weight);
- const arms=resolveArms(run),sweep=ease(-.09,.21,u),armCatch=recoil(u-.085,.11,.26,.38),targets=[[lerp(.20,-.48,sweep)+armCatch,-.08*load,-lerp(.68,.31,sweep)],[lerp(-.72,.42,sweep)-armCatch,.06*load,lerp(.33,.49,sweep)]];
- pose.armRotations=arms.arms.map((arm,i)=>vecLerp(arm,targets[i],weight));pose.elbowAngles=arms.elbows.map((e,i)=>lerp(e,i?lerp(-.90,-1.15,sweep):lerp(-.58,-1.05,sweep),weight));
- const reference=sampleKickReference(u),referenceWeight=reference.weights.blend*weight*(receiving?.14:.30);
- if(referenceWeight>0){
-   pose.lean+=reference.pelvis[0]*.24*referenceWeight;
-   pose.spinePitch+=reference.spine[0]*.24*referenceWeight;
-   pose.chestPitch+=reference.chest[0]*.24*referenceWeight;
-   pose.roll+=reference.pelvis[2]*referenceWeight*.20;
-   pose.spineRoll=lerp(pose.spineRoll||0,reference.spine[2]*.25,referenceWeight);
-   pose.chestRoll=lerp(pose.chestRoll||0,reference.chest[2]*.25,referenceWeight);
-   for(let i=0;i<2;i++){const r=reference.arms[i],target=[r[0]*1.3+.18,r[1]*.45,r[2]*.55],armWeight=reference.weights.blend*weight*(receiving?.20:.90);pose.armRotations[i]=vecLerp(pose.armRotations[i],target,armWeight);pose.elbowAngles[i]=lerp(pose.elbowAngles[i],reference.elbows[i],armWeight);}
- }
- pose.animationSource='CMU 10_03 soccer kick + contact IK';
- if(receiving){pose.headYaw-=.42*smooth(-.46,-.28,u)*(1-smooth(-.20,-.06,u));pose.chestYaw+=.10*smooth(-.46,-.28,u)*(1-smooth(-.20,-.06,u));}pose.kickWeight=weight;
- pose.action=weight<.02?run.action:receiving?'달리며 트래핑':u<-.19?'달리며 킥 준비':u<0?'지지 발 디딤 / 타격':u<.16?'후속 스윙':'다음 보폭';fitKickReach(pose);
- if(receiving&&u>0){ball[0]=pose.feet[0][0]+(BOOT_TOE+BALL_RADIUS)*Math.sin(pose.yaw);ball[2]=pose.feet[0][2]+(BOOT_TOE+BALL_RADIUS)*Math.cos(pose.yaw);}
- return {pose,ball,contactTime,contactOffset};
+// Profiles share an exact ball contact solve and use separate timing, striking
+// surfaces and balance. Tuples for ankle targets are [forward, height, lateral].
+const kickHands = {
+  // Each row is grip, spread, pitch, yaw and roll, in the order of the two hands.
+  receive: {load:[[.25,.33,-.08,-.10,.05],[.20,.42,-.05,.13,-.07]],through:[[.23,.32,.05,-.06,.05],[.34,.23,-.07,.06,-.09]]},
+  inside: {load:[[.32,.27,-.08,-.07,.07],[.25,.40,-.12,.15,-.08]],through:[[.26,.36,.05,-.04,.10],[.39,.20,-.08,.07,-.11]]},
+  loft: {load:[[.30,.39,-.13,-.11,.09],[.22,.49,-.07,.20,-.13]],through:[[.32,.32,.09,-.05,.09],[.40,.25,-.11,.06,-.10]]},
+  drive: {load:[[.36,.34,-.09,-.12,.12],[.25,.52,-.13,.18,-.13]],through:[[.38,.24,.12,-.06,.12],[.48,.16,-.14,.08,-.13]]},
+};
+const kickProfiles = {
+  inside: {
+    backAt: -.155, back: [-.25, .30, .22],
+    followAt: .105, follow: [.44, .285, .035], rejoinAt: .44,
+    contactOffset: [.03648, -.05794, .16396], impactPitch: .06, impactYaw: -1.10, ballHeight: -.01311, ballSide: .04254,
+    strikeSpeed: 6.4, riseSpeed: .35, sweepSpeed: .72,
+    plantAt: -.054, plant: [.26, -.185], plantYaw: .20, releaseAt: .085,
+    baseHeight: .945, load: .026, lift: .022, forwardShift: .062, sideLean: .057,
+    lean: [.16, .18, .23], turn: [[-.16,.32],[-.07,.12],[-.16,.30]],
+    arms: [[.13,-.42,-.49,-.28],[-.48,.25,.31,.40]], captureBlend: .43
+  },
+  drive: {
+    backAt: -.20, back: [-.43, .49, .13],
+    followAt: .155, follow: [.57, .52, .020], rejoinAt: .53,
+    contactOffset: [-.00480, -.05322, .245], impactPitch: .22, impactYaw: .03, ballHeight: -.00814, ballSide: .00015,
+    strikeSpeed: 9.6, riseSpeed: .62, sweepSpeed: .60,
+    plantAt: -.064, plant: [.275, -.17], plantYaw: .12, releaseAt: .108,
+    baseHeight: .94, load: .042, lift: .032, forwardShift: .076, sideLean: .08,
+    lean: [.16, .24, .36], turn: [[-.23,.43],[-.15,.28],[-.30,.53]],
+    arms: [[.30,-.56,-.66,-.35],[-.78,.44,.40,.57]], captureBlend: .89
+  },
+  loft: {
+    backAt: -.225, back: [-.44, .43, .18],
+    followAt: .165, follow: [.48, .60, .105], rejoinAt: .53,
+    contactOffset: [-.00445, -.04636, .24003], impactPitch: .17, impactYaw: -.11, ballHeight: -.05626, ballSide: -.00005,
+    strikeSpeed: 8.1, riseSpeed: 1.48, sweepSpeed: .35,
+    plantAt: -.076, plant: [.21, -.20], plantYaw: .23, releaseAt: .126,
+    baseHeight: .942, load: .036, lift: .027, forwardShift: .060, sideLean: .105,
+    lean: [.00, -.06, .15], turn: [[-.26,.43],[-.13,.25],[-.26,.47]],
+    arms: [[.26,-.44,-.69,-.43],[-.65,.35,.46,.59]], captureBlend: .57
+  },
+  receive: {
+    backAt: -.135, back: [.39, .20, .14],
+    followAt: .108, follow: [.21, .155, .17], rejoinAt: .35,
+    contactOffset: [.03469, -.05796, .18480], impactPitch: -.04, impactYaw: -.91, ballHeight: -.01040, ballSide: .05556,
+    strikeSpeed: -1.35, riseSpeed: -.20, sweepSpeed: -.34,
+    plantAt: -.070, plant: [.22, -.205], plantYaw: .19, releaseAt: .082,
+    baseHeight: .957, load: .045, lift: .016, forwardShift: .031, sideLean: .075,
+    lean: [.10, .12, .22], turn: [[-.20,.18],[-.095,.10],[-.24,.29]],
+    arms: [[.09,-.21,-.41,-.28],[-.30,.21,.37,.43]], captureBlend: 0
+  }
+};
+
+export function sampleKick(origin, yaw, t, contactTime = 0, {
+  power = 1, receiving = false, technique = 'drive', path = null, phase = .2,
+  pace = receiving ? 2.6 : 3.6
+} = {}) {
+  const profile = receiving ? kickProfiles.receive : kickProfiles[technique] ?? kickProfiles.drive;
+  const u = t - contactTime;
+  const forward = [Math.sin(yaw), 0, Math.cos(yaw)];
+  const lateral = [-Math.cos(yaw), 0, Math.sin(yaw)];
+  const travel = path || linearPath(origin[0]-forward[0]*pace*contactTime,
+    origin[1]-forward[2]*pace*contactTime, forward[0]*pace, forward[2]*pace);
+  const root = travel(t);
+  const base = sampleLocomotion(travel,t,{phase,pace});
+  const period = sampleLocomotion(travel,contactTime,{phase,pace}).period || .7;
+
+  // Match the approach stride to the plant, then lock that world-space anchor.
+  // A fast approach leaves the support foot earlier to avoid dragging the shin.
+  const plantAt = contactTime + profile.plantAt;
+  const cycle = Math.round(plantAt/period + phase + .5);
+  const matchedPhase = cycle - .5 - plantAt/period;
+  const gait = at => sampleLocomotion(travel,at,{phase:matchedPhase,pace});
+  const matched = gait(t);
+  const gaitWeight = ease(-.80,-.42,u) * (1-ease(.34,.82,u));
+  const run = blendPose(base,matched,gaitWeight);
+  const weight = ease(-.46,-.28,u) * (1-ease(.22,.68,u));
+  const release = profile.releaseAt - .042*ease(4.2,7,pace);
+  const supportStart = -.30;
+  const supportWeight = ease(supportStart,profile.plantAt,u) * (1-ease(release,release+.18,u));
+  const ball = kickBallPosition(origin,yaw);
+  const contactOffset = profile.contactOffset.slice();
+  const contactDelta = rotate3(contactOffset,[profile.impactPitch,profile.impactYaw,0]);
+  const radiusAhead = Math.sqrt(BALL_RADIUS**2-profile.ballHeight**2-profile.ballSide**2);
+  const hit = localPoint(origin,yaw,.66-radiusAhead-contactDelta[2],
+    BALL_RADIUS+profile.ballHeight-contactDelta[1],.105+profile.ballSide+contactDelta[0]);
+
+  const backAt = profile.backAt, followAt = profile.followAt, rejoinAt = profile.rejoinAt;
+  const effort = receiving ? 1 : clamp(power,.75,1.4);
+  const back = localPoint(travel(contactTime+backAt),yaw,...profile.back);
+  const end = localPoint(travel(contactTime+followAt),yaw,
+    profile.follow[0],profile.follow[1]*(.70+.30*effort),profile.follow[2]);
+  const strikeVelocity = forward.map((value, axis) => value*profile.strikeSpeed*effort
+    + lateral[axis]*profile.sweepSpeed + (axis === 1 ? profile.riseSpeed*effort : 0));
+  const backVelocity = pathVelocity(travel,contactTime+backAt);
+  const followVelocity = pathVelocity(travel,contactTime+followAt);
+  let foot;
+  if (u < backAt) {
+    const prepare = ease(-.44,backAt,u);
+    foot = localPoint(root,yaw,lerp(-.08,profile.back[0],prepare),
+      lerp(.40,profile.back[1],prepare),profile.back[2]);
+  } else if (u < 0) {
+    foot = curve3(back,hit,backVelocity,strikeVelocity,u-backAt,-backAt);
+  } else if (u < followAt) {
+    foot = curve3(hit,end,strikeVelocity,followVelocity,u,followAt);
+  } else if (u < rejoinAt) {
+    const rejoinTime = contactTime + rejoinAt;
+    const after = gait(rejoinTime).feet[0];
+    const a = gait(rejoinTime-.001).feet[0], b = gait(rejoinTime+.001).feet[0];
+    foot = curve3(end,after,followVelocity,b.map((value,i)=>(value-a[i])/.002),
+      u-followAt,rejoinAt-followAt);
+  } else {
+    foot = matched.feet[0];
+  }
+
+  const pose = {...run,feet:run.feet.map(v=>v.slice()),hip:run.hip.slice(),
+    footPitch:run.footPitch.slice(),footYaw:run.footYaw.slice(),footRoll:run.footRoll.slice(),
+    contactOffset,technique};
+  pose.feet[0] = vecLerp(run.feet[0],foot,weight);
+  const support = localPoint(origin,yaw,profile.plant[0],GROUND_FOOT,profile.plant[1]);
+  const approachAt = contactTime + supportStart;
+  const supportRelease = contactTime + release;
+  const supportRejoin = supportRelease + .23;
+  const supportGait = at => {
+    const align = ease(-.80,-.42,at-contactTime) * (1-ease(.34,.82,at-contactTime));
+    return vecLerp(sampleLocomotion(travel,at,{phase,pace}).feet[1],gait(at).feet[1],align);
+  };
+  if (t > approachAt && t < plantAt) {
+    // Move with the pelvis on approach before reaching for the plant.
+    const moveAt = lerp(approachAt,plantAt,.55);
+    const moving = localPoint(travel(moveAt),yaw,receiving ? .255 : .31,.185,profile.plant[1]*.86);
+    const moveVelocity = pathVelocity(travel,moveAt).map((v,axis)=>axis===1 ? -.75 : v);
+    const a = supportGait(approachAt-.001), b = supportGait(approachAt+.001);
+    const approachVelocity = b.map((v,axis)=>(v-a[axis])/.002);
+    pose.feet[1] = t < moveAt
+      ? curve3(supportGait(approachAt),moving,approachVelocity,moveVelocity,t-approachAt,moveAt-approachAt)
+      : curve3(moving,support,moveVelocity,[0,0,0],t-moveAt,plantAt-moveAt);
+  } else if (t >= plantAt && t <= supportRelease) {
+    pose.feet[1] = support;
+  } else if (t > supportRelease && t < supportRejoin) {
+    // Release into the next stride without dragging the foot backwards first.
+    const a = supportGait(supportRejoin-.001), b = supportGait(supportRejoin+.001);
+    const rejoinVelocity = b.map((v,axis)=>(v-a[axis])/.002);
+    pose.feet[1] = curve3(support,supportGait(supportRejoin),[0,0,0],rejoinVelocity,
+      t-supportRelease,supportRejoin-supportRelease);
+  }
+  pose.bootContact = [ease(-.085,-.006,u)*(1-ease(.006,.086,u)),
+    ease(profile.plantAt-.030,profile.plantAt,u)*(1-ease(release,release+.055,u))];
+
+  const load = receiving ? ease(-.18,-.035,u)*(1-ease(.105,.26,u)) :
+    ease(-.44,-.14,u)*(1-ease(-.06,.12,u));
+  const push = ease(-.02,.10,u)*(1-ease(.14,.30,u));
+  const drive = profile.forwardShift * ease(-.38,-.05,u)*(1-ease(.34,.91,u));
+  const shift = localPoint(root,yaw,0,0,-.028*load-.047*supportWeight);
+  const spring = recoil(u-.018,receiving ? .012 : .05,.22,.32);
+  const preload = ease(-.33,-.15,u)*(1-ease(-.09,.02,u));
+  pose.hip[0] = lerp(run.hip[0],shift[0],weight)+forward[0]*drive;
+  pose.hip[2] = lerp(run.hip[2],shift[2],weight)+forward[2]*drive;
+  pose.hip[1] = lerp(run.hip[1],profile.baseHeight-profile.load*load-(receiving ? .026 : .046)*preload+profile.lift*push+spring*.12,weight);
+  pose.yaw = run.yaw + shortestAngle(run.yaw,yaw)*weight;
+
+  const open = ease(backAt-.035,-.055,u)*(1-ease(.065,receiving ? .28 : .27,u));
+  const pitchBack = receiving ? -.10 : technique === 'loft' ? -.24 : -.33;
+  const pitchAfter = receiving ? -.09 : technique === 'loft' ? -.12 : technique === 'inside' ? .06 : .12;
+  const pitch = lerp(pitchBack,profile.impactPitch,ease(backAt,-.047,u))
+    + pitchAfter*ease(.045,.25,u);
+  pose.footPitch[0] = lerp(run.footPitch[0],pitch,weight*(1-ease(followAt,rejoinAt,u)));
+  pose.footYaw[0] = lerp(run.footYaw[0],profile.impactYaw*open,weight);
+  pose.footRoll[0] *= 1-weight;
+  pose.footPitch[1] *= 1-supportWeight;
+  pose.footRoll[1] *= 1-supportWeight;
+  pose.footYaw[1] = lerp(run.footYaw[1],shortestAngle(pose.yaw,yaw+profile.plantYaw),supportWeight);
+
+  // When contact is close to the turf, keep the solid boot's sole clear. The
+  // strike targets use visible Rocketbox mesh surfaces and sit above this plane.
+  const active = ease(-.32,-.18,u)*(1-ease(.21,.37,u));
+  if (active > 0) {
+    const sole = Math.min(...[[0,-.084,.119],[-.03,-.079,.192],[.015,-.066,.226],[0,-.071,-.068]].map(point=>
+      rotate3(point,[pose.footPitch[0],pose.footYaw[0],pose.footRoll[0]])[1]));
+    const floor = -sole+.003;
+    const margin = pose.feet[0][1]-floor;
+    if (margin < .009) {
+      const lift = margin <= -.009 ? -margin : (.009-margin)**2/.036;
+      pose.feet[0][1] += lift*active;
+    }
+  }
+
+  if (technique === 'loft' && !receiving) {
+    pose.feet[0][1] += .012 * ease(-.135,-.080,u) * (1-ease(-.040,-.011,u));
+  }
+  const lean = lerp(profile.lean[0],profile.lean[1],ease(backAt,0,u))
+    + (profile.lean[2]-profile.lean[1])*ease(0,followAt,u);
+  const strength = receiving ? .48 : technique === 'inside' ? .66 : technique === 'loft' ? .92 : 1.18;
+  const windupLoad = ease(-.42,backAt,u) * (1-ease(backAt+.024,-.014,u));
+  const hipDrive = ease(-.055,.091,u) * (1-ease(.17,.39,u));
+  const spineDrive = ease(-.037,.132,u) * (1-ease(.19,.49,u));
+  const chestDrive = ease(.016,.188,u) * (1-ease(.24,.57,u));
+  const chestLift = ease(-.24,-.126,u) * (1-ease(-.079,-.027,u));
+  const absorb = receiving ? ease(-.016,.078,u) * (1-ease(.107,.255,u)) : 0;
+  pose.lean = lerp(run.lean,lean + .020*strength*hipDrive,weight);
+  pose.roll = lerp(run.roll,-profile.sideLean*supportWeight + .025*push
+    - .018*strength*hipDrive,weight);
+  const wind = ease(-.46,backAt,u);
+  const releaseTimes = [[-.16,.055],[-.12,.095],[-.085,.14]];
+  for (const [i, field] of ['pelvisYaw','spineYaw','chestYaw'].entries()) {
+    const [windAngle,releaseAngle] = profile.turn[i];
+    const [start,end] = releaseTimes[i];
+    pose[field] = lerp(run[field],(windAngle*wind+releaseAngle*ease(start,end,u))*effort,weight);
+  }
+  pose.spinePitch = lerp(run.spinePitch || 0,
+    -(receiving ? .035 : .065)*load + spring + strength*(-.056*windupLoad + .068*spineDrive)
+    + .065*absorb,weight);
+  pose.chestPitch = lerp(run.chestPitch || 0,
+    -.023*load + recoil(u-.055,-.048,.25,.34)
+    + strength*(-.051*chestLift + (technique === 'loft' && !receiving ? .040 : .112)*chestDrive)
+    + .063*absorb,weight);
+
+  // Side-foot contact opens the knee and hip as well as the shoe. Blend from
+  // the current sagittal knee pole so the run and the kick use the same rig.
+  const sideFoot = receiving || technique === 'inside';
+  const guide = ease(-.36,-.15,u)*(1-ease(.13,.43,u));
+  // Guide the thigh ahead of the boot so the inside edge can meet the ball
+  // without the knee collapsing away from the target.
+  const openLeg = sideFoot ? ease(backAt-.065,-.065,u)*(1-ease(.10,.30,u)) : 0;
+  pose.kneeHints = [0,1].map(i=>{
+    const sagittal = rotate3(rotate3([(i===0?-1:1)*HIP_SIDE,HIP_DROP,.8],
+      [run.lean,run.pelvisYaw,run.roll]),[0,run.yaw,0]);
+    const from = run.kneeHints?.[i] || add3(run.hip,sagittal);
+    const to = i===0
+      ? localPoint(root,yaw,lerp(.75,1.07,openLeg),lerp(.62,.76,openLeg),lerp(.18,receiving ? .17 : -.04,openLeg))
+      : localPoint(root,yaw,.82,.62,-.22);
+    return vecLerp(from,to,guide*weight);
+  });
+
+  const arm = resolveArms(run);
+  const sweep = ease(-.09,followAt+.05,u);
+  const armCatch = recoil(u-.085,.095,.25,.37);
+  const reference = sampleKickReference(u);
+  const sourceWeight = reference.weights.blend*weight*profile.captureBlend;
+  pose.armRotations = profile.arms.map(([back,through,wide,narrow],i)=>{
+    const target = [lerp(back,through,sweep)+(i===0?armCatch:-armCatch),0,lerp(wide,narrow,sweep)];
+    const authored = vecLerp(arm.arms[i],target,weight);
+    const measured = reference.arms[i];
+    const result = vecLerp(authored,[measured[0]*1.25+.18,measured[1]*.45,measured[2]*.55],sourceWeight);
+    result[2] += (i===0?-.044:.033)*supportWeight;
+    return result;
+  });
+  pose.elbowAngles = arm.elbows.map((value,i)=>lerp(lerp(value,lerp(i?-.84:-.59,i?-1.11:-.93,sweep),weight),
+    reference.elbows[i],sourceWeight));
+  const hands = kickHands[receiving ? 'receive' : technique] ?? kickHands.drive;
+  const balance = ease(-.35,-.13,u)*(1-ease(.19,.58,u));
+  const handSweep = ease(-.085,followAt+.14,u);
+  for(const [channel,index,defaultValue] of [
+    ['handGrip',0,run.grip??.25],['handSpread',1,.21],['wristPitch',2,-.055],
+    ['wristYaw',3,0],['wristRoll',4,0],
+  ]) {
+    pose[channel] = [0,1].map(i=>lerp(run[channel]?.[i]??defaultValue,
+      lerp(hands.load[i][index],hands.through[i][index],handSweep),balance));
+  }
+  pose.spinePitch += reference.spine[0]*.09*sourceWeight;
+  pose.chestPitch += reference.chest[0]*.085*sourceWeight;
+  pose.spineRoll = lerp(pose.spineRoll || 0,reference.spine[2]*.24,sourceWeight*.29)
+    + strength*(.033*windupLoad - .039*spineDrive)*weight;
+  pose.chestRoll = lerp(pose.chestRoll || 0,reference.chest[2]*.24,sourceWeight*.29)
+    + strength*(.059*windupLoad - .068*chestDrive)*weight;
+
+  const watchBall = ease(-.36,-.065,u)*(1-ease(.075,.25,u));
+  const glance = receiving ? .34*ease(-.47,-.30,u)*(1-ease(-.20,-.07,u)) : 0;
+  const gaze = clamp(shortestAngle(yaw,yawFor(ball[0]-pose.hip[0],ball[2]-pose.hip[2])),-.48,.48);
+  const pitchToBall = clamp(Math.atan2(pose.hip[1]+.57-BALL_RADIUS,
+    Math.hypot(ball[0]-pose.hip[0],ball[2]-pose.hip[2]))*.48,.22,.64);
+  pose.headPitch = lerp(run.headPitch,.025+pitchToBall*watchBall-pose.lean-pose.spinePitch-pose.chestPitch,weight);
+  pose.headYaw = lerp(run.headYaw,gaze*watchBall-glance-pose.pelvisYaw-pose.spineYaw-pose.chestYaw,weight);
+  pose.kickWeight = weight;
+  pose.animationSource = receiving ? 'First touch / contact IK' : 'CMU 10_03 soccer kick + contact IK';
+  pose.action = weight<.02 ? run.action : receiving ? '공 받기 · 인사이드 쿠션'
+    : u<backAt ? '달리며 킥 준비' : u<0 ? '지지 발 디딤 / 타격' : u<followAt ? '후속 스윙' : '다음 보폭';
+
+  fitPelvisToFeet(pose,.872,lerp(.018,.034,weight));
+  return {pose,ball,contactTime,contactOffset};
 }
-export function sampleDribble(path,t,{pace=2.8,phase=0,interval=.64,touchOffset=0}={}){
- const pose=sampleLocomotion(path,t,{pace,phase}),clock=(t-touchOffset)/interval,cycle=Math.floor(clock),q=fract(clock),touchTime=cycle*interval+touchOffset,root=path(touchTime),next=path(touchTime+interval);
- const anchorYaw=at=>{const a=path(at-.01),b=path(at+.01),dx=b[0]-a[0],dz=b[1]-a[1],speed=Math.hypot(dx,dz)/.02,raw=yawFor(dx,dz);if(speed>=.35)return raw;let idle;if(typeof path.idleYaw==='function')idle=path.idleYaw(at);else{const past=path(at-.35),future=path(at+.35),vx=future[0]-past[0],vz=future[1]-past[1];idle=Math.hypot(vx,vz)>.015?yawFor(vx,vz):0;}return idle+Math.atan2(Math.sin(raw-idle),Math.cos(raw-idle))*ease(.02,.35,speed);};
- const yaw=anchorYaw(touchTime),i=((cycle%2)+2)%2,lateral=i===0?.105:-.105;
- const start=localPoint(root,yaw,.62,BALL_RADIUS,lateral),nextYaw=anchorYaw(touchTime+interval),end=localPoint(next,nextYaw,.62,BALL_RADIUS,-lateral);
- const ball=vecLerp(start,end,q+.16*q*(1-q));ball[1]=BALL_RADIUS;
- const since=t-touchTime,until=touchTime+interval-t,weight=Math.max(1-smooth(0,.16,since),1-smooth(0,.12,until));
- if(weight>.001){const active=since<.16?i:1-i,anchor=since<.16?start:end,face=since<.16?yaw:nextYaw,target=[anchor[0]-(BOOT_TOE+BALL_RADIUS)*Math.sin(face),BALL_RADIUS,anchor[2]-(BOOT_TOE+BALL_RADIUS)*Math.cos(face)];pose.feet[active]=vecLerp(pose.feet[active],target,weight);pose.footPitch[active]*=1-weight;const desired=Math.atan2(Math.sin(face-pose.yaw),Math.cos(face-pose.yaw)),prior=pose.footYaw[active]||0;pose.footYaw[active]=prior+Math.atan2(Math.sin(desired-prior),Math.cos(desired-prior))*weight;}
- pose.action='드리블';fitKickReach(pose);return {pose,ball,touchTime};
+function dribbleHeading(path, time) {
+  const a=path(time-.04), b=path(time+.04);
+  const dx=b[0]-a[0], dz=b[1]-a[1], speed=Math.hypot(dx,dz)/.08;
+  if(speed>=.35)return {yaw:yawFor(dx,dz),speed};
+  const past=path(time-.35), future=path(time+.35);
+  const idle=path.idleYaw?.(time)??yawFor(future[0]-past[0],future[1]-past[1]);
+  return {yaw:idle+shortestAngle(idle,yawFor(dx,dz))*ease(.02,.35,speed),speed};
+}
+
+function dribbleContact(path, time, foot, anchor) {
+  const {yaw,speed}=dribbleHeading(path,time);
+  const turn=shortestAngle(dribbleHeading(path,time-.14).yaw,dribbleHeading(path,time+.14).yaw);
+  const cut=ease(.10,.56,Math.abs(turn)), side=foot===0?1:-1;
+  const lead=.62-.10*cut+.09*ease(4.5,6.8,speed);
+  const ball=anchor??localPoint(path(time),yaw,lead,BALL_RADIUS,side*(.105+.045*cut));
+  return {time,foot,ball,yaw,face:yaw+clamp(turn*.44,-.25,.25)-side*.085,side,cut};
+}
+
+export function sampleDribble(path,t,{
+  pace=2.8,phase=0,interval=.64,touchOffset=0,firstBall,lastTouch,ballOnly=false,adaptive=false
+}={}) {
+  // When another kick is due, it becomes the last contact of this carry.
+  // Leave time for the support step by removing an otherwise crowded tap.
+  const clock=(t-touchOffset)/interval;
+  const lastCycle=lastTouch?Math.max(0,Math.floor((lastTouch.at-touchOffset-.28)/interval)):Infinity;
+  const cycle=Math.min(lastCycle,Math.floor(clock+1e-9));
+  const foot=((cycle%2)+2)%2, time=touchOffset+cycle*interval;
+  const contact=dribbleContact(path,time,foot,cycle===0?firstBall:null);
+  const finalLeg=cycle===lastCycle;
+  const next=finalLeg
+    ? {time:lastTouch.at,ball:lastTouch.ball,yaw:dribbleHeading(path,lastTouch.at).yaw}
+    : dribbleContact(path,time+interval,1-foot,cycle===-1?firstBall:null);
+  const ballMotion=passTrack(contact.ball,next.ball,next.time-time,{kind:'dribble'}).at(t-time);
+  const result={ball:ballMotion.position,ballSpin:ballMotion.spin,ballVelocity:ballMotion.velocity,touchTime:time,activeFoot:foot};
+  if(ballOnly)return result;
+
+  const pose=sampleLocomotion(path,t,{pace,phase,adaptive});
+  pose.footRoll??=[0,0];
+  let focus=0, counterBalance=0;
+  for(const touch of finalLeg?[contact]:[contact,next]) {
+    const offset=t-touch.time;
+    const weight=offset<0?ease(-.175,0,offset):1-ease(.012,.180,offset);
+    if(weight<=0)continue;
+    const step=touch.foot;
+    const opening=shortestAngle(pose.yaw,touch.face);
+    const pitch=.055, roll=.075*touch.side;
+    const toe=rotate3(rotate3([0,0,BOOT_TOE],[pitch,opening,roll]),[0,pose.yaw,0]);
+    // The boot continues through contact. Both sides of the touch share velocity.
+    const push=.16*Math.tanh(offset/.072);
+    const lift=offset<0?.07*ease(0,.175,-offset):.055*ease(.025,.158,offset);
+    const target=[
+      touch.ball[0]+Math.sin(touch.face)*(push-BALL_RADIUS)-toe[0],
+      touch.ball[1]+lift-toe[1],
+      touch.ball[2]+Math.cos(touch.face)*(push-BALL_RADIUS)-toe[2]
+    ];
+    pose.feet[step]=vecLerp(pose.feet[step],target,weight);
+    pose.footYaw[step]+=shortestAngle(pose.footYaw[step],opening)*weight;
+    pose.footPitch[step]=lerp(pose.footPitch[step],pitch,weight);
+    pose.footRoll[step]=lerp(pose.footRoll[step],roll,weight);
+    const transfer=weight*(.55+.45*touch.cut);
+    pose.hip[1]-=.026*transfer;
+    pose.roll+=.052*touch.side*transfer;
+    pose.chestRoll=(pose.chestRoll||0)-.064*touch.side*transfer;
+    counterBalance+=touch.side*transfer;
+    focus=Math.max(focus,weight);
+  }
+  // Track a point on the route continuously even as ownership of the touch changes.
+  const shoulderLead = .062 * Math.tanh(shortestAngle(pose.yaw,dribbleHeading(path,t+.22).yaw)*2);
+  const overBall = .095 * focus;
+  pose.spinePitch = (pose.spinePitch||0)+.44*overBall;
+  pose.chestPitch = (pose.chestPitch||0)+.56*overBall;
+  pose.spineYaw = (pose.spineYaw||0)+.34*shoulderLead;
+  pose.chestYaw = (pose.chestYaw||0)+.66*shoulderLead-.042*counterBalance;
+  pose.headPitch=(pose.headPitch||0)+.12*focus-.57*overBall;
+  const lookAhead=dribbleHeading(path,t+.28).yaw;
+  pose.headYaw=(pose.headYaw||0)+.34*Math.tanh(shortestAngle(pose.yaw,lookAhead)*1.26)-.66*shoulderLead;
+  for(let i=0;i<2;i++){
+    const side=i===0?1:-1;
+    const reach=Math.max(0,-side*counterBalance);
+    pose.armRotations[i][2]-=side*.125*reach;
+    pose.wristYaw[i]+=side*.19*reach;
+    pose.wristRoll[i]-=side*.085*reach;
+    pose.handGrip[i]=Math.max(.08,pose.handGrip[i]-.12*reach);
+    pose.handSpread[i]+=.11*reach;
+  }
+  pose.action=contact.cut>.24?'방향을 틀며 드리블':'드리블';
+  fitKickReach(pose);
+  return {...result,pose};
 }
 export function sampleOpenPlay(t,team='home',{ballOnly=false}={}){
  const d=team==='home'?1:-1,ids=[7,10,11,9],places=[[-12,7],[1,-5],[16,10],[25,-8]],cell=3.3,total=cell*4,mod=n=>((n%4)+4)%4;
@@ -236,30 +1240,116 @@ export function sampleOpenPlay(t,team='home',{ballOnly=false}={}){
  const actors=new Map();
  for(let j=0;j<4&&!ballOnly;j++){
    const offset=j*cell+.8,n=j+4*Math.round((t-offset)/total),out=leg(n),incoming=leg(n-1),phase=j*.17;
-   const carry=sampleDribble(paths[j],t,{pace:4,phase,touchOffset:incoming.arrival}),carryWeight=smooth(incoming.arrival+.16,incoming.arrival+.48,t)*(1-smooth(out.kickAt-.62,out.kickAt-.46,t));let state=blendPose(sampleLocomotion(paths[j],t,{pace:4,phase}),carry.pose,carryWeight);
+   const carry=sampleDribble(paths[j],t,{pace:4,phase,touchOffset:incoming.arrival,firstBall:incoming.target,lastTouch:{at:out.kickAt,ball:out.start}}),carryWeight=smooth(incoming.arrival+.16,incoming.arrival+.48,t)*(1-smooth(out.kickAt-.62,out.kickAt-.46,t));let state=blendPose(sampleLocomotion(paths[j],t,{pace:4,phase}),carry.pose,carryWeight);
    if(t>out.kickAt-.80&&t<out.kickAt+.82)state=blendPose(state,sampleKick(out.origin,out.yaw,t,out.kickAt,{path:paths[j],pace:4,phase,technique:out.loft?'loft':'inside'}).pose,ease(out.kickAt-.80,out.kickAt-.60,t));
    else if(t>incoming.arrival-.80&&t<incoming.arrival+.82)state=blendPose(state,blendPose(sampleKick(incoming.receiveOrigin,incoming.receiveYaw,t,incoming.arrival,{receiving:true,path:paths[j],pace:4,phase}).pose,carry.pose,carryWeight),ease(incoming.arrival-.80,incoming.arrival-.60,t));
    fitKickReach(state);actors.set(ids[j],state);
  }
- const flightIndex=Math.floor((t-.8)/cell+1e-10),flight=leg(flightIndex),v=t-flight.arrival;let ball;
- if(t<flight.arrival)ball=sampleBallFlight(flight.start,flight.target,t-flight.kickAt,flight.duration,{loft:flight.loft});
+ const flightIndex=Math.floor((t-.8)/cell+1e-10),flight=leg(flightIndex);let ball;
+ let ballSpin;
+ if(t<flight.arrival){const state=sampleBallFlightState(flight.start,flight.target,t-flight.kickAt,flight.duration,{loft:flight.loft});ball=state.position;ballSpin=state.spin;}
  else{
-   const receiving=sampleKick(flight.receiveOrigin,flight.receiveYaw,t,flight.arrival,{receiving:true,path:paths[flight.k],pace:4,phase:flight.k*.17}),carry=sampleDribble(paths[flight.k],t,{pace:4,phase:flight.k*.17,touchOffset:flight.arrival}),next=leg(flightIndex+1);
-   ball=vecLerp(receiving.ball,carry.ball,smooth(.16,.48,v));ball=vecLerp(ball,next.start,smooth(next.kickAt-.55,next.kickAt-.02,t));
+   const next=leg(flightIndex+1);
+   const carry=sampleDribble(paths[flight.k],t,{
+     touchOffset:flight.arrival,firstBall:flight.target,lastTouch:{at:next.kickAt,ball:next.start},ballOnly:true
+   });
+   ball=carry.ball;ballSpin=carry.ballSpin;
  }
- return {actors,ball,sender:ids[flight.j],receiver:ids[flight.k],action:t<flight.arrival?(flight.loft?'로빙 패스':'빠른 패스'):'달리며 볼 컨트롤'};
+ return {actors,ball,ballSpin,sender:ids[flight.j],receiver:ids[flight.k],action:t<flight.arrival?(flight.loft?'로빙 패스':'빠른 패스'):'달리며 볼 컨트롤'};
 }
-export function sampleMotionStudio(t,type='run',variant='careless'){
+function integratedEase(time, start, end) {
+  if(time<=start)return 0;
+  if(time>=end)return time-(start+end)/2;
+  const q=(time-start)/(end-start);
+  return (end-start)*q**3*(1-.5*q);
+}
+const cutRoute=time=>[
+  -6+2.05*time+2.4*integratedEase(time,.04,.80)-1.82*integratedEase(time,1.07,1.48)
+    +1.22*integratedEase(time,1.86,2.44)-2.12*integratedEase(time,2.94,3.7),
+  2.65*(integratedEase(time,1.10,1.61)-integratedEase(time,2.23,2.87))
+];
+const RECEIVE_AT=1.4;
+const receiveRoute=linearPath(-2.8*RECEIVE_AT,0,2.8,0);
+function receiveIntoStride(path,yaw,t,arrival,pace,ballOnly){
+  const origin=path(arrival),mark=kickBallPosition(origin,yaw);
+  const carry=sampleDribble(path,t,{pace,touchOffset:arrival,firstBall:mark,ballOnly});
+  if(ballOnly)return {mark,ball:carry.ball,ballSpin:carry.ballSpin};
+  const receive=sampleKick(origin,yaw,t,arrival,{receiving:true,path,pace});
+  return {
+    pose:blendPose(receive.pose,carry.pose,ease(arrival+.10,arrival+.45,t)),
+    mark,
+    ball:carry.ball,
+    ballSpin:carry.ballSpin,
+  };
+}
+export function sampleMotionStudio(t,type='run',variant='careless',{ballOnly=false}={}){
  if(type==='model'){const pose=sampleIdle([0,0],Math.PI/2-t*.8,t);pose.headPitch=0;return {pose,ball:[0,BALL_RADIUS,0],action:'모델 보기 · 전신 / 재질 / 얼굴'};}
- if(type==='reaction'){const contactTime=1.4,height=variant==='serious'?.58:variant==='reckless'?.33:.11,early=variant==='clean'?-.32:0,pitch=variant==='serious'?-1.05:variant==='reckless'?-.35:0,pose=sampleFoulReaction([0,0],Math.PI/2,t,contactTime,variant),receiver=sampleSlideTackle([variant==='clean'?.425:0,height,variant==='clean'?-.22:.13],Math.PI/2,t,contactTime+early,{pitch,reaction:variant}),u=t-contactTime,ball=[.54+Math.max(0,u-early)*(variant==='clean'?7.6:3.6),BALL_RADIUS,-.22-Math.max(0,u-early)*.35];return {pose,receiver,ball,action:pose.action+' / '+receiver.action,contactTime};}
- if(type==='tackle'){const pose=sampleSlideTackle([0,.115,0],Math.PI/2,t,1.4),ball=t<1.4?[BALL_RADIUS,.115,0]:[BALL_RADIUS+(t-1.4)*7.6,.115,-(t-1.4)*4.4];return {pose,ball,action:'슬라이딩 태클 · '+pose.action,contactTime:1.4};}
- if(['walk','run','sprint','dribble'].includes(type)){
-   const speed={walk:1.35,run:4.8,sprint:7.2,dribble:4.4}[type],path=linearPath(-speed*2,0,speed,0),carry=type==='dribble'?sampleDribble(path,t,{pace:speed}):null,pose=carry?.pose||sampleLocomotion(path,t,{pace:speed});
-   return {pose,ball:carry?.ball||[0,BALL_RADIUS,0],action:pose.action+' · '+speed.toFixed(1)+' m/s'};
+ if(type==='reaction'){
+   const contactTime=1.4,clean=variant==='clean',early=clean?-.32:0;
+   const height=variant==='serious'?.58:variant==='reckless'?.33:.11;
+   const pitch=variant==='serious'?-1.05:variant==='reckless'?-.35:0;
+   const pose=sampleFoulReaction([0,0],Math.PI/2,t,contactTime,variant);
+   const receiver=sampleSlideTackle([clean?.425:0,height,clean?-.22:.13],Math.PI/2,t,contactTime+early,{pitch,reaction:variant});
+   const elapsed=t-contactTime-early,start=[.54,BALL_RADIUS,-.22];
+   const velocity=clean?[7.6,2.4,-4.4]:[3.6,0,-.35];
+   const spin=clean?[-8,9,-14]:[velocity[2]/BALL_RADIUS,0,-velocity[0]/BALL_RADIUS];
+   const ball=looseBallTrack(start,velocity,{spin}).at(elapsed);
+   return {pose,receiver,ball:ball.position,ballSpin:elapsed>=0?ball.spin:undefined,action:pose.action+' / '+receiver.action,contactTime};
  }
- const loft=type==='lob',shot=type==='shot',distance=loft?21:shot?25:16,duration=loft?1.7:shot?1.1:.88,contactTime=1.4,arrival=contactTime+duration;
- const kick=sampleKick([0,0],Math.PI/2,t,contactTime,{power:shot?1.3:1,technique:shot?'drive':loft?'loft':'inside'}),receiver=sampleKick([distance,0],-Math.PI/2,t,arrival,{receiving:true}),ball=t<contactTime?kick.ball:sampleBallFlight(kick.ball,receiver.ball,t-contactTime,duration,{loft:loft||shot});
- return {pose:kick.pose,receiver:receiver.pose,ball,action:(loft?'로빙 패스':shot?'강한 슈팅':'빠른 패스')+' · '+kick.pose.action+(t<contactTime?'':t<arrival?' / 공 이동':' / 수신'),contactTime,arrival};
+ if(type==='tackle'){
+   const contactTime=1.4,pose=sampleSlideTackle([0,BALL_RADIUS,0],Math.PI/2,t,contactTime);
+   const start=[BALL_RADIUS,BALL_RADIUS,0];
+   const impact=looseBallTrack(start,[7.6,.74,-4.4],{spin:[-5,9,-12]}).at(t-contactTime);
+   return {pose,ball:impact.position,ballSpin:t>=contactTime?impact.spin:undefined,
+     action:'슬라이딩 태클 · '+pose.action,contactTime};
+ }
+ if(type==='turn'||type==='dribble'){
+   const carry=type==='dribble'?sampleDribble(cutRoute,t,{pace:4.6,adaptive:true}):null;
+   const pose=carry?.pose||sampleLocomotion(cutRoute,t,{pace:4.6,adaptive:true});
+   const action=carry?pose.action:'감속 · 디딤 · 방향 전환';
+   return {pose,ball:carry?.ball||[0,BALL_RADIUS,0],ballSpin:carry?.ballSpin,action};
+ }
+ if(['walk','run','sprint'].includes(type)){
+   const speed={walk:1.35,run:4.8,sprint:7.2}[type],path=linearPath(-speed*2,0,speed,0);
+   const pose=sampleLocomotion(path,t,{pace:speed});
+   return {pose,ball:[0,BALL_RADIUS,0],action:pose.action+' · '+speed.toFixed(1)+' m/s'};
+ }
+ if(type==='receive'){
+   const yaw=.76,{pose,mark,ball,ballSpin}=receiveIntoStride(receiveRoute,yaw,t,RECEIVE_AT,2.8,ballOnly);
+   const from=[mark[0]+4.6*Math.sin(yaw),BALL_RADIUS,mark[2]+4.6*Math.cos(yaw)];
+   const arrival=passTrack(from,mark,.82).at(t-RECEIVE_AT+.82);
+   return {pose,ball:t<RECEIVE_AT?arrival.position:ball,ballSpin:t<RECEIVE_AT?arrival.spin:ballSpin,
+     action:t<RECEIVE_AT?'공을 보며 몸 열기':t<RECEIVE_AT+.22?'첫 터치 · 공을 진행 방향으로':'드리블',contactTime:RECEIVE_AT};
+ }
+ const loft=type==='lob',shot=type==='shot',duration=loft?1.75:shot?1.1:.88,contactTime=1.4,yaw=-1.30;
+ const kickMark=kickBallPosition([0,0],Math.PI/2);
+ const kick=ballOnly?null:sampleKick([0,0],Math.PI/2,t,contactTime,{power:shot?1.3:1,technique:shot?'drive':loft?'loft':'inside'});
+ const approachZ=1.28*integratedEase(0,-.08,.46);
+ const landing=shot?[25,BALL_RADIUS,.1]:loft?[21,BALL_RADIUS,.18]:kickBallPosition([16,approachZ],yaw);
+ const track=passTrack(kickMark,landing,duration,{loft:loft||shot,kind:shot?'shot':'pass'});
+ const flight=track.at(t-contactTime);
+ const flightAction=flight.bounces>0
+   ?(flight.position[1]<=BALL_RADIUS+1e-5&&Math.abs(flight.velocity[1])<.001?'잔디 위로 구르는 중':'잔디에 튀는 중')
+   :shot?'슈팅 비행':'공 이동';
+ if(shot){
+   return {pose:kick?.pose,ball:flight.position,ballSpin:t<contactTime?[0,0,0]:flight.spin,
+     ballBounces:flight.bounces,action:'강한 슈팅 · '+(t<contactTime?kick?.pose.action:flightAction),
+     contactTime,arrival:contactTime+duration};
+ }
+ // Leave the high pass free through its bounces; the receiver meets it after it settles.
+ const receiveAt=loft?3.42:duration,arrival=contactTime+receiveAt;
+ const mark=track.at(receiveAt).position,footOffset=kickBallPosition([0,0],yaw);
+ const path=time=>{
+   const elapsed=time-arrival;
+   return [mark[0]-footOffset[0]-2.58*elapsed,
+     mark[2]-footOffset[2]+.72*elapsed+1.28*integratedEase(elapsed,-.08,.46)-approachZ];
+ };
+ const receive=receiveIntoStride(path,yaw,t,arrival,2.85,ballOnly);
+ const ball=t<arrival?flight.position:receive.ball;
+ const ballSpin=t<contactTime?[0,0,0]:t<arrival?flight.spin:receive.ballSpin;
+ const action=t<contactTime?kick?.pose.action:t<arrival?flightAction:t<arrival+.28?'퍼스트 터치':'받은 뒤 드리블';
+ return {pose:kick?.pose,receiver:receive.pose,ball,ballSpin,
+   ballBounces:flight.bounces,action:(loft?'로빙 패스':'빠른 패스')+' · '+action,contactTime,arrival};
 }
 // One continuous route per player, including the switch from receiving to
 // carrying to passing. These routes stay on the pitch for arbitrarily long play.
@@ -283,20 +1373,23 @@ function passingSequence(mark,d,kickAt,{cross=false,ids=[10,7,11,9]}={}){
    for(let j=0;j<4&&!ballOnly;j++){
      const cycle=Math.max(0,Math.round((t-kickAt-j*cell)/total)),out=leg(j+cycle*4),incoming=j+cycle*4>0?leg(j+cycle*4-1):null,phase=j*.17,path=paths[j];
      const run=sampleLocomotion(path,t,{pace:3.6,phase});let state=blendPose(sampleIdle(path(t),j===0?yaw:run.yaw,t),run,smooth(.04,1.0,run.speed||0));
-     if(incoming){const carry=sampleDribble(path,t,{pace:3.6,phase,touchOffset:incoming.arrive}),weight=smooth(incoming.arrive+.16,incoming.arrive+.48,t)*(1-smooth(out.at-.62,out.at-.46,t));state=blendPose(state,carry.pose,weight);
+     if(incoming){const carry=sampleDribble(path,t,{pace:3.6,phase,touchOffset:incoming.arrive,firstBall:incoming.end,lastTouch:{at:out.at,ball:out.start}}),weight=smooth(incoming.arrive+.16,incoming.arrive+.48,t)*(1-smooth(out.at-.62,out.at-.46,t));state=blendPose(state,carry.pose,weight);
        if(t>incoming.arrive-.80&&t<incoming.arrive+.82)state=blendPose(state,blendPose(sampleKick(incoming.receiveOrigin,incoming.receiveYaw,t,incoming.arrive,{receiving:true,path,phase}).pose,carry.pose,weight),ease(incoming.arrive-.80,incoming.arrive-.60,t));
      }
      if(t>out.at-.80&&t<out.at+.82)state=blendPose(state,sampleKick(out.root,out.face,t,out.at,{path,phase,technique:out.loft?'loft':'inside'}).pose,ease(out.at-.80,out.at-.60,t));
      actors.set(ids[j],state);
    }
-   let ball;
+   let ball,ballSpin;
    if(t<kickAt)ball=mark.slice();
-   else if(t<flight.arrive)ball=sampleBallFlight(flight.start,flight.end,t-flight.at,flight.flight,{loft:flight.loft});
+   else if(t<flight.arrive){const state=sampleBallFlightState(flight.start,flight.end,t-flight.at,flight.flight,{loft:flight.loft});ball=state.position;ballSpin=state.spin;}
    else{
-     const path=paths[flight.k],phase=flight.k*.17,receive=sampleKick(flight.receiveOrigin,flight.receiveYaw,t,flight.arrive,{receiving:true,path,phase}),carry=sampleDribble(path,t,{pace:3.6,phase,touchOffset:flight.arrive}),next=leg(n+1);
-     ball=vecLerp(receive.ball,carry.ball,smooth(flight.arrive+.16,flight.arrive+.48,t));ball=vecLerp(ball,next.start,smooth(next.at-.55,next.at-.02,t));
+     const next=leg(n+1);
+     const carry=sampleDribble(paths[flight.k],t,{
+       touchOffset:flight.arrive,firstBall:flight.end,lastTouch:{at:next.at,ball:next.start},ballOnly:true
+     });
+     ball=carry.ball;ballSpin=carry.ballSpin;
    }
-   return {ball,actors,passAt:flight.at,arrival:flight.arrive,initialArrival:arrival,sender:ids[flight.j],receiver:ids[flight.k],phase:t<kickAt?'setup':t<flight.arrive?'pass':'carry',action:t<kickAt?'프리킥 준비':t<flight.arrive?(flight.loft?'크로스 / 로빙 패스':'짧은 패스'):'볼 컨트롤 · 공격 연결'};
+   return {ball,ballSpin,actors,passAt:flight.at,passSound:flight.loft?'chip':'kick',arrival:flight.arrive,initialArrival:arrival,sender:ids[flight.j],receiver:ids[flight.k],phase:t<kickAt?'setup':t<flight.arrive?'pass':'carry',action:t<kickAt?'프리킥 준비':t<flight.arrive?(flight.loft?'크로스 / 로빙 패스':'짧은 패스'):'볼 컨트롤 · 공격 연결'};
  };
 }
 const restartSequences=new WeakMap();
@@ -308,23 +1401,27 @@ function restartSequence(record,start){
  const kickPath=tt=>{const u=tt-kickAt,q=clamp((u+1.1)/.3),s=u<-.8?-.95+.3*(q**3-.5*q**4):u>.8?.8+.6*(1-Math.exp(-(u-.8)/.6)):u;return [origin[0]+d*3.6*s,origin[1]];};
  const kickState=t=>{const kick=sampleKick(origin,yaw,t,kickAt,{power:1.1,technique:'drive',path:kickPath});return blendPose(sampleIdle(kickPath(t),yaw,t),kick.pose,smooth(.04,1,kick.pose.speed||0));};
  const end=[(record.goal?54:50)*d,record.goal?.26:.45,record.goal?1.7:-.9],duration=Math.max(.38,Math.hypot(end[0]-start.x,end[2]-start.z)/(restart==='penalty'?24:22)),saveAt=kickAt+duration;
- const rebound=s=>{const coast=1-Math.exp(-s*1.7);return [end[0]-d*3.2*coast,Math.max(BALL_RADIUS,end[1]+1.1*s-4.905*s*s),end[2]-1.5*coast];};
- const passing=passingSequence(mark,d,kickAt,{cross:style==='cross'}),defence=passingSequence(rebound(1.55),-d,saveAt+1.55,{ids:[4,7,11,9]}),kickoffAt=saveAt+4.1,kickoff=passingSequence([0,BALL_RADIUS,0],-d,kickoffAt),dropPath=linearPath(start.x-.62*d-3.4*d*1.92,start.z+.105*d,3.4*d,0),dropEnd=sampleDribble(dropPath,3,{pace:3.4}).ball,dropPass=passingSequence(dropEnd,d,3);
+ const shotTrack=passTrack(mark,end,duration,{loft:true,kind:'shot'}),arrival=shotTrack.at(duration);
+ const afterContact=record.goal
+   ? createBallTrack(end,arrival.velocity,{spin:arrival.spin,goalFrame:true,net:true})
+   : createBallTrack(end,[-d*4.35,.91,-2.1],{spin:[-7,7,d*15],restitution:.46});
+ const drop=looseBallTrack([start.x,1.25,start.z],[0,0,0],{restitution:.47});
+ const passing=passingSequence(mark,d,kickAt,{cross:style==='cross'}),defence=passingSequence(afterContact.at(1.55).position,-d,saveAt+1.55,{ids:[4,7,11,9]}),kickoffAt=saveAt+4.1,kickoff=passingSequence([0,BALL_RADIUS,0],-d,kickoffAt),dropPath=linearPath(start.x-.62*d-3.4*d*1.92,start.z+.105*d,3.4*d,0),dropEnd=sampleDribble(dropPath,3,{pace:3.4}).ball,dropPass=passingSequence(dropEnd,d,3);
  const sample=(t,options={})=>{
    const base={kickAt,duration,q:clamp((t-kickAt)/duration),team,inPlay:t>=kickAt,canAdvance:t>=kickAt+7,fade:0};
    if(style==='short'||style==='cross')return {...base,...passing(t,options)};
    if(style==='drop'){
      if(t>=3)return {...base,...dropPass(t,options),inPlay:true};
      const elapsed=Math.max(0,t-.65),control=sampleDribble(dropPath,t,{pace:3.4}),carry=t>1.92?control:null,pose=blendPose(sampleLocomotion(dropPath,t,{pace:3.4}),control.pose,smooth(1.68,1.91,t)),future=dropPass(t,options).actors.get(10),weight=ease(2.25,3,t);
-     return {...base,ball:carry?.ball||[start.x,t<.65?1.25:Math.max(BALL_RADIUS,1.25-4.905*elapsed*elapsed),start.z],actors:new Map([[10,future?blendPose(pose,future,weight):pose]]),phase:t<1.132?'drop':'carry',inPlay:t>=1.132,action:t<1.132?'드롭볼':'볼 컨트롤 · 공격 연결'};
+     const dropped=drop.at(elapsed),landed=dropped.bounces>0;
+     return {...base,ball:carry?.ball||dropped.position,ballSpin:carry?.ballSpin??dropped.spin,actors:new Map([[10,future?blendPose(pose,future,weight):pose]]),phase:landed?'carry':'drop',inPlay:landed,action:landed?'볼 컨트롤 · 공격 연결':'드롭볼'};
    }
-   if(record.goal&&t>=saveAt+2.6){const next=kickoff(t,options);return {...base,...next,team:other,phase:t<kickoffAt?'kickoff':next.phase,inPlay:t>=kickoffAt,action:t<kickoffAt?'득점 후 상대 팀 킥오프':next.action,fade:1-ease(saveAt+2.6,saveAt+3.1,t),canAdvance:t>=kickoffAt+4};}
+   if(record.goal&&t>=saveAt+2.6){const next=kickoff(t,options);return {...base,...next,team:other,kickoffAt,phase:t<kickoffAt?'kickoff':next.phase,inPlay:t>=kickoffAt,action:t<kickoffAt?'득점 후 상대 팀 킥오프':next.action,fade:1-ease(saveAt+2.6,saveAt+3.1,t),canAdvance:t>=kickoffAt+4};}
    const actors=options.ballOnly?new Map():new Map([[10,kickState(t)]]);
-   if(!record.goal&&t>=saveAt+1.55){const next=defence(t,options);return {...base,...next,team:other,otherTeam:team,otherActors:actors,saveAt,phase:next.phase,action:next.action,inPlay:true};}
-   let ball=t<kickAt?mark:sampleBallFlight(mark,end,t-kickAt,duration,{loft:true});
-   if(t>saveAt){const s=t-saveAt;ball=record.goal?[end[0]+d*.45*Math.sin(Math.min(1,s/.22)*Math.PI)*Math.exp(-s*2),Math.max(BALL_RADIUS,end[1]-4.905*s*s),end[2]+.12*(1-Math.exp(-s*3))]:rebound(s);}
+   if(!record.goal&&t>=saveAt+1.55){const next=defence(t,options);return {...base,...next,team:other,otherTeam:team,otherActors:actors,saveAt,saveTarget:end,phase:next.phase,action:next.action,inPlay:true};}
+   const flight=t<kickAt?{position:mark}:t<=saveAt?shotTrack.at(t-kickAt):afterContact.at(t-saveAt);
    const extra=!record.goal?defence(t,options).actors:new Map();
-   return {...base,ball,actors,otherActors:extra,otherTeam:other,shot:true,saveAt,phase:t<kickAt?'setup':t<saveAt?'shot':record.goal?'goal':'rebound',inPlay:t>=kickAt&&!(record.goal&&t>=saveAt),action:t<kickAt?'슈팅 준비':t<saveAt?'슈팅':record.goal?'득점 · 상대 팀 킥오프 준비':'선방 · 세컨드 볼 경합',fade:record.goal?ease(saveAt+2.1,saveAt+2.6,t):0};
+   return {...base,ball:flight.position,ballSpin:flight.spin,actors,otherActors:extra,otherTeam:other,shot:true,saveAt,saveTarget:end,phase:t<kickAt?'setup':t<saveAt?'shot':record.goal?'goal':'rebound',inPlay:t>=kickAt&&!(record.goal&&t>=saveAt),action:t<kickAt?'슈팅 준비':t<saveAt?'슈팅':record.goal?'득점 · 상대 팀 킥오프 준비':'선방 · 세컨드 볼 경합',fade:record.goal?ease(saveAt+2.1,saveAt+2.6,t):0};
  };
  restartSequences.set(record,{key,sample});return sample;
 }

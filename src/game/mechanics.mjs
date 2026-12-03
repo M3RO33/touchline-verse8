@@ -2,6 +2,7 @@ export const TEAMS={home:'노스 FC',away:'이스트 유나이티드'};
 export const RESTARTS={play:'플레이 재개',advantage:'어드벤티지',free:'직접 프리킥',offside:'오프사이드 → 간접 프리킥',indirect:'간접 프리킥',penalty:'페널티킥',drop:'드롭볼'};
 export const CARDS={none:'카드 없음',yellow:'옐로카드',red:'레드카드'};
 export const BASE_PAY=1000000;
+export const CAREER_REVIEW_MINUTES=Object.freeze([6,13,20,28,36,43,51,58,65,73,81,88]);
 export const opposite=t=>t==='home'?'away':'home';
 // Offside is an offence whose restart is an indirect free kick. Either UI entry
 // expresses that same restart; disciplinary choices are independent of grading.
@@ -43,16 +44,18 @@ export function makeMatch(seed=Date.now(),{stage=null}={}){
       dive:{type:'dive',x:32,z:7,attack:'home',jersey:5,restart:'indirect',card:'yellow',title:'공격수가 페널티 지역 부근에서 넘어졌습니다.',detail:'수비수의 발과 공격수 사이에 실제 접촉이 있었는지 확인하세요.',explanation:'공격수가 접촉 없이 고의로 넘어져 주심을 속이려 했습니다. 시뮬레이션을 확인하고 중단한 경기는 상대 팀의 간접 프리킥으로 재개합니다. 경고 여부는 별도로 선택하며 판정 점수에 반영하지 않습니다.'}
     };
     const pools=[
-      ['careless','offside','handball','clean','advantage','holding','referee','onside'],
-      ['careless','onside','reckless','holding','handball','dangerous','referee','offside'],
-      ['holding','offside','handball','clean','advantage','dangerous','dive','onside'],
-      ['dive','offside','reckless','holding','handball','serious','dangerous','onside'],
-      ['holding','offside','handball','dive','advantage','serious','dangerous','onside']
-    ],minutes=definitions.map(e=>e.minute),margin=Math.max(.18,.95-level*.15);
+      ['careless','offside','handball','holding','reckless','clean','advantage','careless','holding','referee','handball','onside'],
+      ['careless','onside','reckless','holding','offside','handball','dangerous','advantage','referee','careless','holding','offside'],
+      ['holding','offside','handball','reckless','dangerous','clean','advantage','holding','dangerous','dive','handball','onside'],
+      ['dive','offside','reckless','holding','dangerous','handball','serious','holding','offside','dangerous','reckless','onside'],
+      ['holding','offside','handball','dive','reckless','advantage','serious','dangerous','holding','handball','dive','onside']
+    ],margin=Math.max(.18,.95-level*.15);
     definitions=pools[level-1].map((type,i)=>{
-      const e={...(extras[type]||legacy[type]),minute:minutes[i]};
+      const e={...(extras[type]||legacy[type]),minute:CAREER_REVIEW_MINUTES[i]};
+      // Repeat the offence in a different area so players must read the new play.
+      if(pools[level-1].indexOf(type)!==i){e.z=-e.z;e.attack=opposite(e.attack);}
       if(type==='offside'||type==='onside')e.offset=(type==='offside'?1:-1)*(margin+rand()*.10);
-      if((type==='offside'||type==='onside')&&e.minute>=45)e.detail=`침투 패스가 나간 순간의 신체 위치와 공, 두 번째 수비수의 기준선을 비교하세요.`;
+      if(type==='offside'||type==='onside')e.detail='패스 순간 공과 두 번째로 뒤에 있는 상대를 기준으로 공격수의 위치를 확인하세요.';
       return e;
     });
   }

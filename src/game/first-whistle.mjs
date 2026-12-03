@@ -2,7 +2,7 @@ import {makeMatch,evaluateDecision} from './mechanics.mjs';
 export const FIRST_WHISTLE_KEY='touchline.first-whistle.v1';
 export const ARRIVAL=[
  {speaker:'선배 심판',text:'오늘 친선경기 주심이 못 온대. 네가 맡아볼래?',button:'제가 맡아볼게요'},
- {speaker:'선배 심판',text:'첫 경기니까 내가 같이 볼게. 선수들 말보다, 네 눈으로 확인한 걸 믿어.',button:'피치로 나가기'}
+ {speaker:'선배 심판',text:'휘슬이 울리면 VAR이 열려. 세 장면을 같이 보면서 시점을 바꾸고, 한 프레임씩 돌려 보고, 오프사이드 기준선도 그어 보자.',button:'피치로 나가기'}
 ];
 export const LESSONS=[
  {type:'careless',title:'엇갈리는 주장',voices:'공격수 “발목부터 걸었어요!” · 수비수 “공 보고 들어갔어요!”',prompt:'말이 다르네. 접촉 순간을 네 눈으로 확인해 봐.',question:'공과 발목, 어느 쪽에 먼저 닿았지?',skill:'접촉 순서',success:'발목에 먼저 닿았지. 네가 확인한 근거로 경기를 다시 시작하면 돼.'},
@@ -26,16 +26,39 @@ export function observeLesson(story,action){
  return lessonReady(story);
 }
 export function lessonReady(story){return story.phase==='review'&&story.contact&&(story.index===2?story.defenderLine&&story.attackerLine:story.angle);}
-export function lessonInstruction(story){
+export function lessonSteps(story){
+ const offside=story.index===2;
+ return [
+  {label:offside?'패스 순간':'접촉 순간',done:story.contact},
+  ...(offside?[{label:'수비선',done:story.defenderLine},{label:'공격선',done:story.attackerLine}]:[{label:'다른 시점',done:story.angle}]),
+  {label:'판정',done:story.phase==='result'}
+ ];
+}
+export function lessonInstruction(story,{drawing=false,atMoment=true,restartSelected=false}={}){
  const lesson=LESSONS[story.index];
  if(story.phase==='arrival')return {...ARRIVAL[story.arrival],action:'arrival'};
- if(story.phase==='live')return {speaker:'선배 심판',text:story.index===0?'첫 배정이네. 일단 경기를 보자. 의심스러운 순간이 오면 같이 확인하자.':'경기가 다시 이어진다. 다음 장면은 네가 먼저 판단해 봐.',button:'',action:null};
- if(story.phase==='result')return {speaker:'선배 심판',text:lesson.success,button:'',action:null};
+ if(story.phase==='live')return {speaker:'선배 심판',text:'휘슬이 울리면 VAR이 열려. 경기 진행 패널의 「다음 판정 장면」을 누르면 사건 직전부터 볼 수 있어.',button:'다음 판정 장면',action:'skip'};
+ if(story.phase==='result')return {speaker:'선배 심판',text:lesson.success+' 「경기 재개」를 눌러 판정이 어떻게 적용되는지 봐.',button:'',action:null};
  if(story.phase==='resume')return {speaker:'선배 심판',text:'네 판정대로 경기가 이어지는 걸 봐. 이제 다음 장면으로 가자.',button:'',action:null};
- if(!story.contact)return {speaker:'선배 심판',text:story.retry||lesson.prompt,button:story.index===2?'패스 순간 보기':'접촉 순간 보기',action:'contact'};
- if(story.index<2&&!story.angle)return {speaker:'선배 심판',text:'한쪽에서만 보지 말자. 다른 각도에서도 한번 확인해 봐.',button:'다른 각도에서 보기',action:'angle'};
- if(story.index===2&&(!story.defenderLine||!story.attackerLine))return {speaker:'선배 심판',text:!story.defenderLine?'파란 선을 두 번째로 뒤에 있는 상대 위치에 놓아봐. 손과 팔은 제외하고.':'이제 주황 선을 공격수의 득점 가능한 신체 부위에 놓아봐. 공의 위치도 같이 확인해.',button:'기준선 도구 열기',action:'lines'};
- return {speaker:'선배 심판',text:story.retry||lesson.question,button:'판정 선택하기',action:'judge'};
+ const offside=story.index===2;
+ const momentLabel=offside?'패스 순간':'접촉 순간';
+ if(!story.contact||(offside&&!atMoment&&!lessonReady(story)))return {
+  speaker:'선배 심판',
+  text:offside?'VAR의 「패스 순간」을 누르면 공이 패스한 발을 떠나는 프레임에 멈춰. 그때 선수들의 위치를 비교해야 해.':'VAR의 「접촉 순간」을 눌러 두 선수가 부딪히는 프레임에 멈춰 봐. 공과 발목 중 무엇을 먼저 건드렸는지 볼 거야.',
+  button:momentLabel+' 보기',action:'contact'
+ };
+ if(!offside&&!story.angle)return {speaker:'선배 심판',text:'「골라인」 시점에서 태클을 다른 방향으로 봐. VAR 막대를 왼쪽으로 끌거나 「접촉 순간」 옆 이전·다음 프레임 버튼으로 공이 움직인 순간을 찾아봐.',button:'골라인 시점 보기',action:'angle'};
+ if(offside&&!drawing&&(!story.defenderLine||!story.attackerLine))return {speaker:'선배 심판',text:'VAR의 「기준선」을 누르면 위에서 내려다보는 시점으로 바뀌어. 파란 수비선과 주황 공격선을 한 번씩 놓아 봐.',button:'기준선 도구 열기',action:'lines'};
+ if(offside&&(!story.defenderLine||!story.attackerLine))return {
+  speaker:'선배 심판',
+  text:!story.defenderLine?'노스 FC가 오른쪽 골대로 공격 중이야. 오른쪽 골라인에서 두 번째로 가까운 상대에 파란 선을 놓아 봐. 경기장을 클릭하거나 터치하고, 「위치 미세 조정」으로 맞춰. 팔과 손은 제외야.':'이제 주황 선을 공격수의 득점 가능한 신체 부위에 놓아 봐. 공격수가 파란 선과 공보다 모두 상대 골라인에 가까웠는지 확인해.',
+  action:'lines'
+ };
+ return {
+  speaker:'선배 심판',
+  text:story.retry||(restartSelected?'「공을 받아 재개할 팀」을 확인한 뒤 「판정 확정」을 눌러.':lesson.question+' 판정 패널에서 「경기 재개」 방식과 공을 받을 팀을 골라.'),
+  button:restartSelected?'':'판정 선택으로 이동',action:'judge'
+ };
 }
 export function attemptLesson(story,event,decision){
  if(!lessonReady(story))return {accepted:false,correct:false};

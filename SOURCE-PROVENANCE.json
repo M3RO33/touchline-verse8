@@ -1,53 +1,96 @@
 {
-  "gameVersion": "1.14.0",
-  "baseline": "Touchline v16 fixture lobby, bottom VAR console, rebuilt athlete and sourced motion",
+  "gameVersion": "1.28.0",
   "files": {
-    "app.js": "e3991090db513a1abe49ab3168dac9aae84015e60b4e20c1ceff74ecb40e43ef",
-    "athlete-anchors.mjs": "6e0f91f1645102d303af547e409b9a78f559d1285c0c6dfd6fe23e90d2141ac5",
+    "app.js": "504e70651e790df171fa218e9cd938d17c0374df502142f3e36b20d98d43e6ab",
+    "athlete-anchors.mjs": "60785ce0db04e543760688c8402ecc37931abb9bcc593bfb8f6d629fe0bdac93",
     "athlete-data.mjs": "ff8cf4e08c7ae157691fac8e689100477509e5bae4079c89693de104fdb45782",
-    "athlete-layout.mjs": "4b59957ab33c3962e4639cf1fffae63b7e94933e7019d241b9aeb5b21944b4b9",
-    "athlete-model.mjs": "459599636555d422919a616d1e0d1dca6be94936dd1c608d43510eedfb9ee4fb",
-    "athlete-resources.mjs": "7a8c61760578bf89e4b3920668d401452653ccc0e03a38a286fa8cb2c75f657d",
-    "athlete-textures.mjs": "40b4b2f26aef65903c08ce2deda8f480922ce64468c602fa0cca896899912356",
-    "career.mjs": "a4c79d410de6f508e4c4bb9fc135d6d830d5f66d892a4a286b877aacb49a0cf8",
-    "choreography.mjs": "3df21a679fe3f8a104c0b58d6a45141c584069b6d089fcb4dac4311fb4f34dcd",
-    "first-whistle.mjs": "d2711f76c2f62a61112b849e7c27d5b28e093a87054146b983ab311711253f65",
-    "flow.mjs": "52ab9fc4151fba141b3ada943d28c7363993ff5a483d8171a9f55de3da127d58",
+    "athlete-layout.mjs": "1ee21929921c3fdfcd895ed40de1d6dc1c634bb9d9b307a7cccf9d7b9ff03e98",
+    "athlete-model.mjs": "cf7333195e4791af5ed17bcd2211499372f927fb5738e5244bcc817bc2da0f63",
+    "athlete-resources.mjs": "c4d3e44804a5af6d01e9689396d7ae7877ae4c5360242917fcd40f49e1e2b9a6",
+    "athlete-textures.mjs": "9ae6ab83d7b8d11a68c1737a4c9c431dc584d73c8494840950bdfbb38563948f",
+    "ball-lab.mjs": "aa33fa8001f871d607ef4f9246d9d861ea36e82792b9414297938e7c2cef9ce1",
+    "ball-physics.mjs": "82999f251832a939f04acbda6c345e3de78f7a3fad76a2702f9183e9c733106d",
+    "career.mjs": "cf10c6ddf3ae2ae9de5b635cf9ea497f4d0b2308f1d09e8025e05db710425662",
+    "choreography.mjs": "a723ab62bb962057ff9a35b7f09b753c5dcbb40a534ae7c23ee0cb7f224fd5d4",
+    "costume-icon-banana.mjs": "fa30403797fd978a19abc4398f1ebe08f22339f3df4a098775eec636dedd1e1f",
+    "costume-icon-liberty.mjs": "996e401b6775bc511b9e24be0774bc1f596b4fd96db140f4bec95b9160e822ba",
+    "first-whistle.mjs": "8bc5c38a9a30cda07a1e908377c7c0be829be3f04fa37b4412bd26b9646e33d3",
+    "flow.mjs": "a83d3ac3408c60881c33d7ca523a188e852a64b43ed7cd57fb1db475a06ca068",
+    "gait-clock.mjs": "25d8a69854888f97bdd215ce1bb6dea4c77948198efd0696c74dc203278c011d",
+    "keeper-motion.mjs": "14958556c8c335515c2a2cf954deda5e4e3c03c6dadac91ae7d80914813c89df",
     "kick-reference.mjs": "1679767ce37e5b61546d0d1933d3392b200a376f386c876ed85091edeeb2635c",
     "locomotion-clips.mjs": "53bf98aa7927e941c08a33d3f8d03f137427a1a976f63f516fa79dc36576d5cd",
-    "locomotion-library.mjs": "c8b3df503eb43c1cb4a661222807f03fa08c93f75251cbca748342964591052a",
+    "locomotion-library.mjs": "4b9c040481bdcd88c901e230fce3c04606f5b5bb2deca617ca82d4541a4c53d4",
     "match-clock.mjs": "5a0d2901b1a77b3085e4cfc3e170cd843bd7ea19433ff980c2fc20790b36d77b",
-    "mechanics.mjs": "0d0cdea1cac2d67025049db55a1cb9ee9e0dd439960d86a4e1ea19eeea0af190",
-    "motion.mjs": "61580dea11436c993bb7f72d2cc9be71564cc23709e53b4a4377593a902237da",
-    "physics.mjs": "d502d22c8426ca8c82d926d35b327a0feba7974e69ffc62ee85a023dfb332b9c",
-    "players.js": "a0cc6d2566671125e203fe0a2ec5b9221a6c9205fb894e4d1c6410cb585c4ce6",
+    "mechanics.mjs": "6c7cc5fbf5d05fd95fcb64f852850a20c0bf7374c9be2485e423c647795115f9",
+    "motion.mjs": "c0466522c99403a4ee428063cee24291d8823ed68c425f2501fbb22f9372b58b",
+    "outfit-bear.mjs": "5150c9b52af688904709586e264ea3fdc4d9566cbeccf3bc4f8e9ad62858ed87",
+    "outfit-burger-dog.mjs": "26e772b2972be166b4b492cf5b24b8adc13fb862166e679b52d4bd6057fcb25c",
+    "outfit-cute-one.mjs": "d03292df64ae19a8de897cf76d380cdf83790cab191b0ec4f856d8ff822cbfda",
+    "outfit-medical.mjs": "78bc9095a64233d9920effe01d162231c4d647ded3375b508c1b66e7282d46b5",
+    "outfit-prison.mjs": "4ca92d626d983d1ddef619f085d01b865347863ec5094a333ebf493b05ea0629",
+    "physics.mjs": "37cf798be66ec6eb1e16fd82f1815a7d8bfbb127add983109bc28b30d227e2c2",
+    "pitch-audio.mjs": "e6b4218e6daece1729c584dedabc8753c09708d1db5b46b277ef2e823dd6e5c0",
+    "players.js": "3a74d1204a5aedc4bef4abfabff54184d86acc4e9fa398bc2d9d3f76fb2b83f2",
+    "referee-costume-rig.mjs": "866504f256fc195cb6fb7c985824a5b8bac274702b4d5f8945d02e2c3989ef7e",
+    "referee-outfit-assets.mjs": "f0606ab6779c0b857d3ae9775f3b51c167eb6bb538791b637d21dceac9422a1f",
+    "referee-outfits.mjs": "cb57001ee1f7ab9988ab9ec6a207ace94a51097f9221d8b130a3a28108ee1a50",
     "review-timer.mjs": "973291a7077c05346baf86305b9460755dc42a5302fe60981ab1940468f649f9",
+    "rocketbox-gait.mjs": "0cdd29e684a5e05441b4f3dc01e96d6db6113c288bf45dcf65a1440e4bdfbbb0",
     "rulebook.mjs": "77ce943b809c00fa6863cc653affb7bfbe35994ea495ef2a3c42d900565dffed",
-    "scene.js": "f269fe4d49aacee435b0fedca0fb4912300895761fdb490f0633b0ee0c839b53",
+    "scene.js": "bc4a1e957fc65fe51bc2bffb4cd56a3b81543d88b5c28c65957a59822a90a1f3",
     "tactics.mjs": "a6b422fccf24bca88ee8d40d240825617d031ebbe38b388abfc2e224347b48eb",
     "venue.mjs": "c8d362bc9e60e7910b3bf35a764815f3df73f1aad268fcc0c22f5239fb392c44",
-    "visuals.js": "75f1ac67bc4ea5057ef71672a8653d3f96805c8211dfb1cd77dd47e06dfb1ca8"
+    "visuals.js": "9cc0e9ea6139371c0eead96db02ffcbe54e26f4f77b3a62c43b7792433d0ec95"
   },
   "assets": {
     "athlete-geometry.bin": {
-      "bytes": 1593050,
-      "sha256": "ab1c4bd9d7d40613b253dd0ece7dc2d19d133d0f6fa6ac6dc5cac5c55b65923f"
+      "bytes": 388652,
+      "sha256": "4badb182ae7dfba7e2173c0aad9161d4e2da3788649a5b4a33892c0ddc87ab4e"
     },
-    "eye.jpg": {
-      "bytes": 5976,
-      "sha256": "f5bc3c888f65a4c7b11dfd515909be5ceaf633b6f89405b833e57d01e308e0ac"
+    "referee-bear.glb": {
+      "bytes": 1679560,
+      "sha256": "99dc16bfa4bc10ca12aeab7a922e918c71d9a71c285ebe14fd8f3d006570fc21"
     },
-    "hair-atlas.png": {
-      "bytes": 267268,
-      "sha256": "be4949b230248d1751e111ba251390013d54334aff7c002e7eaab66d91ec9fad"
+    "referee-burger-dog.glb": {
+      "bytes": 3690994,
+      "sha256": "8b352a932c990f3a9d7b57df3d801fd0744fda0fe2798c68e5bfaec027b71673"
     },
-    "skin-light.jpg": {
-      "bytes": 295979,
-      "sha256": "0749ae503819197c0b20fe2c407672e40f09e0b37ccb2ef2d7f4cfbf336c0762"
+    "referee-cute-one.glb": {
+      "bytes": 137672,
+      "sha256": "543101b48441be2aeb383abee5cc96580f310bccfe240373e3845bac4fd02826"
     },
-    "skin.jpg": {
-      "bytes": 199464,
-      "sha256": "f1dcd6d8253df8a84b8a35be108c3f989edce011f3659abc1a8b6711f962a820"
+    "referee-medical.glb": {
+      "bytes": 1741168,
+      "sha256": "ebbf77717ce7ed365e1c113b71afb77e786556f7f70f6556cb7ed3bf5f10519b"
+    },
+    "referee-prison.glb": {
+      "bytes": 2711032,
+      "sha256": "71e711373e3cbfffd47b4a2ea89841d84006003b1e99623aff8809eed7a4ff6b"
+    },
+    "rocketbox-body-normal.png": {
+      "bytes": 321355,
+      "sha256": "4db848688868863e6d734188e487dc4b2118080fc263c7168a33caa7855f44ce"
+    },
+    "rocketbox-body.jpg": {
+      "bytes": 192527,
+      "sha256": "c34fb051c7e8abc0ce42ff11ece72c653e6cdf3f55d8790832c6ab0a63d38cc6"
+    },
+    "rocketbox-head-normal.png": {
+      "bytes": 273840,
+      "sha256": "696c39b06a2f5bb9fd6dcc81f909ea563d2618b55d3bebc2ba7f486e25fe36ba"
+    },
+    "rocketbox-head.jpg": {
+      "bytes": 168928,
+      "sha256": "e043c1449ac420131693590edc751db045a1b10ef6ba22daff6ec90a73ffb4c3"
     }
-  }
+  },
+  "licenses": [
+    "ASSET-CREDITS.txt",
+    "CMU-DISTRIBUTION.txt",
+    "LICENSE-Microsoft-Rocketbox.txt",
+    "LICENSE-three.txt",
+    "SHIPPED-SOURCES.txt",
+    "quaternius-ual1-license.txt"
+  ]
 }

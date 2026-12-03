@@ -1,26 +1,83 @@
 import * as THREE from 'three';
 import {ATHLETE_DATA} from './athlete-data.mjs';
 import {ATHLETE_TEXTURES} from './athlete-textures.mjs';
-const decoded=new Map(),geometryCache=new Map(),textureCache=new Map();
-const palettes={home:{shorts:'#19313d',socks:'#e1e8df',boot:'#4bc4ce'},away:{shorts:'#24322f',socks:'#dd7045',boot:'#ebc862'},ref:{shorts:'#17282b',socks:'#1c292c',boot:'#17272c'}};
-function array(text,Type){if(ArrayBuffer.isView(text))return text;const bytes=Uint8Array.from(atob(text),c=>c.charCodeAt(0));return new Type(bytes.buffer);}
-function base(lod){
- if(decoded.has(lod))return decoded.get(lod);const d=ATHLETE_DATA[lod],g=new THREE.BufferGeometry();
- g.setAttribute('position',new THREE.BufferAttribute(array(d.position,Float32Array),3));g.setAttribute('normal',new THREE.BufferAttribute(array(d.normal,Int16Array),3,true));g.setAttribute('uv',new THREE.BufferAttribute(array(d.uv,Float32Array),2));g.setAttribute('skinIndex',new THREE.BufferAttribute(array(d.skinIndex,Uint8Array),4));
- const w=array(d.skinWeight,Uint16Array),weights=new Float32Array(w.length);for(let i=0;i<w.length;i+=4){const total=w[i]+w[i+1]+w[i+2]+w[i+3];for(let j=0;j<4;j++)weights[i+j]=w[i+j]/total;}g.setAttribute('skinWeight',new THREE.BufferAttribute(weights,4));g.setIndex(new THREE.BufferAttribute(array(d.index,Uint16Array),1));d.groups.forEach(x=>g.addGroup(x.start,x.count,x.materialIndex));
- const kinds=array(d.kind,Uint8Array),colors=array(d.color,Uint16Array);decoded.set(lod,{g,kinds,colors});return decoded.get(lod);
+const decoded = new Map(), geometryCache = new Map(), textureCache = new Map();
+const refereeColors = new WeakMap();
+const palettes = {
+  home: {shorts: '#172c40', socks: '#e9eee9', boots: '#dce7e9'},
+  away: {shorts: '#202825', socks: '#ce5b39', boots: '#f0ddd0'},
+  ref: {shorts: '#151c20', socks: '#222c30', boots: '#afb9bd'},
+};
+function base(lod) {
+  if (decoded.has(lod)) return decoded.get(lod);
+  const data = ATHLETE_DATA[lod];
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(data.position, 3));
+  geometry.setAttribute('normal', new THREE.BufferAttribute(data.normal, 3, true));
+  geometry.setAttribute('uv', new THREE.BufferAttribute(data.uv, 2));
+  geometry.setAttribute('uv1', new THREE.BufferAttribute(data.uv1, 2));
+  geometry.setAttribute('skinIndex', new THREE.BufferAttribute(data.skinIndex, 4));
+  const weights = new Float32Array(data.skinWeight.length);
+  for (let index = 0; index < weights.length; index += 4) {
+    const total = data.skinWeight[index] + data.skinWeight[index + 1] + data.skinWeight[index + 2] + data.skinWeight[index + 3];
+    for (let slot = 0; slot < 4; slot++) weights[index + slot] = data.skinWeight[index + slot] / total;
+  }
+  geometry.setAttribute('skinWeight', new THREE.BufferAttribute(weights, 4));
+  geometry.setIndex(new THREE.BufferAttribute(data.index, 1));
+  for (const group of data.groups) geometry.addGroup(group.start, group.count, group.materialIndex);
+  const mesh = {g: geometry, kinds: data.kind};
+  decoded.set(lod, mesh);
+  return mesh;
 }
-export function athleteGeometry(lod,team){
- const key=lod+'/'+team;if(geometryCache.has(key))return geometryCache.get(key);const {g:template,kinds,colors}=base(lod),g=new THREE.BufferGeometry();for(const [key,value]of Object.entries(template.attributes))g.setAttribute(key,value);g.setIndex(template.index);template.groups.forEach(x=>g.addGroup(x.start,x.count,x.materialIndex));
- const palette=palettes[team],shorts=new THREE.Color(palette.shorts),socks=new THREE.Color(palette.socks),boot=new THREE.Color(palette.boot),oldBoot=new THREE.Color('#4bc4ce'),rgb=new Float32Array(colors.length);
- for(let i=0;i<kinds.length;i++){const c=kinds[i]===3||kinds[i]===5?shorts:kinds[i]===4?socks:null;if(c){rgb.set(c.toArray(),i*3);}else{for(let j=0;j<3;j++)rgb[i*3+j]=colors[i*3+j]/65535;if(kinds[i]===6&&Math.abs(rgb[i*3]-oldBoot.r)+Math.abs(rgb[i*3+1]-oldBoot.g)+Math.abs(rgb[i*3+2]-oldBoot.b)<.015)rgb.set(boot.toArray(),i*3);}}
- g.setAttribute('color',new THREE.BufferAttribute(rgb,3));g.computeBoundingSphere();g.userData.source='Quaternius' ;g.userData.lod=lod;geometryCache.set(key,g);return g;
+
+export function athleteGeometry(lod, team) {
+  const key = lod + '/' + team;
+  if (geometryCache.has(key)) return geometryCache.get(key);
+  const {g: template, kinds} = base(lod);
+  const geometry = new THREE.BufferGeometry();
+  for (const [name, attribute] of Object.entries(template.attributes)) geometry.setAttribute(name, attribute);
+  geometry.setIndex(template.index);
+  for (const group of template.groups) geometry.addGroup(group.start, group.count, group.materialIndex);
+  const palette = palettes[team];
+  const colors = {3: new THREE.Color(palette.shorts), 4: new THREE.Color(palette.socks), 6: new THREE.Color(palette.boots)};
+  const rgb = new Float32Array(kinds.length * 3);
+  rgb.fill(1);
+  for (let index = 0; index < kinds.length; index++) colors[kinds[index]]?.toArray(rgb, index * 3);
+  geometry.setAttribute('color', new THREE.BufferAttribute(rgb, 3));
+  geometry.computeBoundingSphere();
+  geometry.userData.source = 'Microsoft Rocketbox';
+  geometry.userData.lod = lod;
+  geometryCache.set(key, geometry);
+  return geometry;
+}
+
+export function setRefereeKitColors(player,palette){
+  for(const [mesh,lod] of [[player.skin,'near'],[player.farSkin,'far']]){
+    const original=athleteGeometry(lod,'ref').getAttribute('color');
+    if(!palette){
+      mesh.geometry.setAttribute('color',original);
+      continue;
+    }
+    let attr=refereeColors.get(mesh);
+    if(!attr){
+      attr=original.clone();
+      refereeColors.set(mesh,attr);
+    }
+    mesh.geometry.setAttribute('color',attr);
+    const colors={3:new THREE.Color(palette[0]),4:new THREE.Color(palette[1]),6:new THREE.Color(palette[2])};
+    const kinds=base(lod).kinds;
+    for(let i=0;i<kinds.length;i++){
+      const color=colors[kinds[i]];
+      if(color)attr.setXYZ(i,color.r,color.g,color.b);
+    }
+    attr.needsUpdate=true;
+  }
 }
 export function athleteTexture(name){
  if(textureCache.has(name))return textureCache.get(name);
  let resolve,reject;const ready=new Promise((yes,no)=>{resolve=yes;reject=no;});
  const tex=new THREE.TextureLoader().load(ATHLETE_TEXTURES[name],resolve,undefined,reject);
- tex.userData.ready=ready;tex.colorSpace=THREE.SRGBColorSpace;tex.anisotropy=4;textureCache.set(name,tex);return tex;
+ tex.userData.ready=ready;tex.colorSpace=name.endsWith('Normal')?THREE.NoColorSpace:THREE.SRGBColorSpace;tex.anisotropy=4;textureCache.set(name,tex);return tex;
 }
 export function waitForAthleteTextures(){return Promise.all([...textureCache.values()].map(tex=>tex.userData.ready));}
 function withClothContactGeometry(baseGeometry,lod){

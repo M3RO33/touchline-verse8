@@ -1,6 +1,8 @@
-import {sampleLocomotion,sampleIdle,sampleKick,sampleDribble,kickBallPosition,blendPose,fitKickReach,localPoint,yawFor,ease,clamp,vecLerp,BALL_RADIUS} from './motion.mjs';
+import {sampleKeeperForShot} from './keeper-motion.mjs';
+import {sampleLocomotion,sampleIdle,sampleKick,sampleDribble,kickBallPosition,blendPose,carryGaitRoute,fitKickReach,localPoint,yawFor,ease,clamp,vecLerp,BALL_RADIUS} from './motion.mjs';
 import {selectPassOption,assessPassLane,pointSegmentDistance,tacticalTargets} from './tactics.mjs';
-import {samplePassPhysics,sampleLooseBall,separatePlayers} from './physics.mjs';
+import {separatePlayers} from './physics.mjs';
+import {passTrack,createBallTrack,createParryTrack,createRollingArrival} from './ball-physics.mjs';
 
 export const MATCH_SECONDS=300;
 export const CLOCK_RATE=90/MATCH_SECONDS;
@@ -77,7 +79,7 @@ export function createMatchFlow({seed=1,id='flow',duration=25,half=1,roster=flow
       const end=[(goal?53.5:50)*d,goal?.34:.62,(rand()-.5)*(goal?4:3)],at=time,flight=Math.max(.45,Math.hypot(end[0]-last.p[0],end[2]-last.p[1])/24),arrive=at+flight;
       shot={type:'shot',team,sender:owner,at,arrive,origin:last.p,end,goal,yaw:yawFor(end[0]-last.p[0],end[2]-last.p[1]),loft:true};commands.push(shot);events.push({id:id+'-shot',type:'shot',team,at});
       if(goal){events.push({id:id+'-goal',type:'goal',team,at:arrive});reset=arrive+2.6;break;}
-      const defender=nearest(other(team),[end[0]-3*d,end[2]-2]),receiveAt=arrive+1.1,receive=reachable(defender.id,receiveAt,[end[0]-3.7*d,end[2]-2]);
+      const defender=nearest(other(team),[end[0]-3*d,end[2]-2]),receiveAt=arrive+1.32,receive=reachable(defender.id,receiveAt,[end[0]-3.7*d,end[2]-2]);
       key(defender.id,receiveAt,receive);commands.push({type:'rebound',team:other(team),sender:owner,receiver:defender.id,at:arrive,arrive:receiveAt,origin:xy(end),receive,yaw:directionFor(other(team),half)*Math.PI/2,loft:true});
       team=other(team);owner=defender.id;root=receive;time=receiveAt+1.0;key(owner,time,field([root[0]+directionFor(team,half)*2,root[1]]));count++;shot.done=true;continue;
     }
@@ -98,7 +100,10 @@ export function createMatchFlow({seed=1,id='flow',duration=25,half=1,roster=flow
     travel=clamp(distance(last.p,receive)/(wide?20:17),.55,2.25);arrive=time+travel;receive=reachable(player.id,arrive,receive);
     if(continuation&&arrive>duration-.12)break;
     const yaw=yawFor(receive[0]-last.p[0],receive[1]-last.p[1]),receiveYaw=nextD*Math.PI/2;
-    key(player.id,arrive,receive);commands.push({type:intercept?'interception':Math.abs(receive[1]-last.p[1])>15?'switch':'pass',team,sender:owner,receiver:player.id,at:time,arrive,origin:last.p,receive,yaw,receiveYaw,loft:Math.abs(receive[1]-last.p[1])>15&&travel>1,tactic:choice.progress<0?'recycle':choice.id===previousSender?'one-two':wide?'width':'progress',laneClearance:lane.clearance,pressure:choice.pressure});
+    const width=Math.abs(receive[1]-last.p[1]),range=distance(last.p,receive);
+    const loft=travel>.9&&(width>15||!intercept&&variation>.62&&width>9&&range>15);
+    const driven=!loft&&range>8&&travel>.56&&variation>.30&&variation<.66;
+    key(player.id,arrive,receive);commands.push({type:intercept?'interception':width>15?'switch':'pass',team,sender:owner,receiver:player.id,at:time,arrive,origin:last.p,receive,yaw,receiveYaw,loft,driven,tactic:choice.progress<0?'recycle':choice.id===previousSender?'one-two':wide?'width':'progress',laneClearance:lane.clearance,pressure:choice.pressure});
     if(intercept)events.push({id:id+'-turnover-'+count,type:'turnover',team:nextTeam,at:arrive});
     previousSender=owner;team=nextTeam;owner=player.id;const carry=.8+rand()*.55;time=arrive+carry;root=field([receive[0]+nextD*(1.9+rand()),receive[1]+(rand()-.5)*2]);key(owner,time,root);count++;
     if(shot?.done&&count>=6)break;
@@ -109,18 +114,54 @@ export function createMatchFlow({seed=1,id='flow',duration=25,half=1,roster=flow
     future=createMatchFlow({seed:seed+7919,id:id+'-kickoff',duration:duration-reset,half,roster,entry:nextEntry,target,targetVelocity,kickoff:true,allowGoal:false});
     events.push(...future.events.map(e=>({...e,at:e.at+reset})));
   }else if(target){
-    const arrive=duration-.55;let at=Math.max(time+.15,arrive-clamp(distance(root,xy(target.ball))/18,.65,2.4)),senderRoot;
-    // The next clip starts with this player preparing the pass. Finish the
-    // ordinary attack by feeding that same player, rather than cutting scenes.
-    const nextTeam=target.team,targetOwner=target.owner||nearest(nextTeam,xy(target.ball))?.id,receivePose=target.actors.get(targetOwner),receive=xy(receivePose.hip);
-    // Account for the sender's required exit location before timing this pass.
-    // Using its old carry position could otherwise compress a 30m feed into a
-    // sub-second flight while the whole team moves toward the next VAR clip.
-    for(let i=0;i<5;i++){senderRoot=constrained(owner,at,field([root[0]+directionFor(team,half)*Math.min(7,Math.max(0,at-time)*2.8),root[1]]));at=Math.max(time+.15,arrive-clamp(distance(senderRoot,xy(target.ball))/22,.65,3.5));}
-    senderRoot=constrained(owner,at,field([root[0]+directionFor(team,half)*Math.min(7,Math.max(0,at-time)*2.8),root[1]]));key(owner,at,senderRoot);key(targetOwner,arrive,receive);
-    commands.push({type:nextTeam===team?'build':'interception',team,sender:owner,receiver:targetOwner,at,arrive,origin:senderRoot,receive,yaw:yawFor(target.ball[0]-senderRoot[0],target.ball[2]-senderRoot[1]),receiveYaw:receivePose.yaw??directionFor(nextTeam,half)*Math.PI/2,loft:distance(senderRoot,xy(target.ball))/(arrive-at)>10,end:target.ball,staging:true});
+    const nextTeam=target.team, finish=xy(target.ball);
+    const incoming=xy(target.ballVelocity??[0,0,0]), endSpeed=Math.hypot(...incoming);
+    const receivers=active(nextTeam).filter(p=>p.id!==owner&&target.actors.has(p.id))
+      .sort((a,b)=>distance(xy(target.actors.get(a.id).hip),finish)-distance(xy(target.actors.get(b.id).hip),finish));
+    let receiver=target.owner||nearest(nextTeam,finish)?.id;
+    let arrive=duration, end=target.ball, rollout=null, receiveYaw;
+    if(Math.abs(target.ball[1]-BALL_RADIUS)<.00001&&Math.abs(target.ballVelocity?.[1]??0)<.06){
+      for(const player of receivers){
+        const finalRoot=xy(target.actors.get(player.id).hip);
+        const toward=endSpeed>.05?incoming:finish.map((v,i)=>v-finalRoot[i]);
+        const length=Math.hypot(...toward);
+        const direction=length>.001?toward.map(v=>v/length):[directionFor(nextTeam,half),0];
+        const heading=yawFor(...direction);
+        const rollTime=clamp(.36+distance(finalRoot,finish)/4.2,.64,2.10);
+        if(duration-rollTime<time+1.10)continue;
+        const roll=createRollingArrival(target.ball,rollTime,direction,endSpeed);
+        const offset=kickBallPosition([0,0],heading);
+        const receive=[roll.start[0]-offset[0],roll.start[2]-offset[2]];
+        const contactAt=duration-rollTime;
+        if(distance(constrained(player.id,contactAt,receive),receive)>.01)continue;
+        key(player.id,contactAt,receive);
+        receiver=player.id;arrive=contactAt;end=roll.start;receiveYaw=heading;rollout=roll;
+        break;
+      }
+    }
+    // Fit the final feed to the receiver's reachable position. The contact
+    // happens before the scene cut only when a player can actually reach it.
+    const destination=xy(end), firstPossible=Math.min(time+.15,arrive-.25);
+    const planTime=point=>Math.max(firstPossible,arrive-clamp(distance(point,destination)/18,.60,3.5));
+    const senderAt=at=>constrained(owner,at,field([root[0]+directionFor(team,half)*Math.min(7,Math.max(0,at-time)*2.8),root[1]]));
+    let at=planTime(root);
+    for(let i=0;i<5;i++)at=planTime(senderAt(at));
+    const senderRoot=senderAt(at);
+    key(owner,at,senderRoot);
+    const range=distance(senderRoot,destination);
+    commands.push({type:nextTeam===team?'build':'interception',team,sender:owner,receiver,at,arrive,
+      yaw:yawFor(end[0]-senderRoot[0],end[2]-senderRoot[1]),receiveYaw,loft:range/(arrive-at)>10,
+      end,staging:true,rollout});
   }
   const endTime=reset||duration;
+  const firstCommand=commands[0];
+  if(kickoff&&firstCommand){
+    // Set the taker's strike waypoint around the stationary centre spot, even
+    // when the first pass turns across the taker's starting direction.
+    const strike=tracks.get(firstCommand.sender).find(k=>Math.abs(k.t-firstCommand.at)<1e-6);
+    const offset=kickBallPosition([0,0],firstCommand.yaw);
+    if(strike)strike.p=[entry.ball[0]-offset[0],entry.ball[2]-offset[2]];
+  }
   for(const c of commands){
     if(c.type==='rebound')continue;
     const keys=tracks.get(c.sender),index=keys.findIndex(k=>Math.abs(k.t-c.at)<1e-6),a=keys[Math.max(0,index-1)],b=keys[Math.min(keys.length-1,index+1)];
@@ -154,6 +195,24 @@ export function createMatchFlow({seed=1,id='flow',duration=25,half=1,roster=flow
     c.path=tracks.get(c.sender);c.origin=c.path(c.at);c.pace=Math.max(2.8,Math.min(7,distance(c.path(c.at-.01),c.path(c.at+.01))/.02));c.start=c.type==='rebound'?shot.end:kickBallPosition(c.origin,c.yaw);
     if(c.receiver){c.receivePath=tracks.get(c.receiver);c.receive=c.receivePath(c.arrive);c.receivePace=Math.max(2.8,Math.min(7,distance(c.receivePath(c.arrive-.01),c.receivePath(c.arrive+.01))/.02));c.receiveYaw??=directionFor(c.receiver.split('-')[0],half)*Math.PI/2;c.end??=kickBallPosition(c.receive,c.receiveYaw);}
   }
+  for (const command of commands) {
+    const duration = command.arrive - command.at;
+    command.ballTrack = command.type === 'rebound'
+      ? createParryTrack(command.start, command.end, duration)
+      : passTrack(command.start, command.end, duration, {
+          loft: command.type === 'shot' || command.loft&&command.end[1]>BALL_RADIUS+.00001,
+          kind: command.type === 'shot' ? 'shot' : command.loft ? 'landing-pass' : command.driven ? 'driven' : 'pass'
+        });
+    if (command.type === 'shot' && command.goal) {
+      const arrival = command.ballTrack.at(duration);
+      command.netTrack = createBallTrack(arrival.position, arrival.velocity, {
+        spin: arrival.spin, goalFrame: true, net: true
+      });
+    }
+  }
+  const entryTrack=firstCommand&&!kickoff
+    ? passTrack(entry.ball,firstCommand.start,firstCommand.at,{kind:'dribble'})
+    : null;
   // Anticipate crossings from the complete routes. Each pair keeps one lateral
   // avoidance side through the encounter instead of exchanging push direction
   // after their centres cross, which would make a rendered player teleport.
@@ -168,7 +227,7 @@ export function createMatchFlow({seed=1,id='flow',duration=25,half=1,roster=flow
   }
   const contactMobility=(id,t)=>1-commands.reduce((weight,c)=>Math.max(weight,c.sender===id?1-ease(.50,1.10,Math.abs(c.at-t)):0,c.receiver===id?1-ease(.50,1.10,Math.abs(c.arrive-t)):0),0);
   const avoidanceRate=30,avoidanceCount=Math.ceil(endTime*avoidanceRate)+1,rawAvoidance=new Map(collisionIds.map(id=>[id,[]])),avoidance=new Map();
-  const idleHeadings=new Map();
+  // Store the route's facing when its velocity drops below walking pace.
   for(const p of roster){
     const path=tracks.get(p.id),angles=[];let heading=entry.actors.get(p.id)?.yaw??directionFor(p.team,half)*Math.PI/2;
     for(let frame=0;frame<avoidanceCount;frame++){
@@ -176,7 +235,7 @@ export function createMatchFlow({seed=1,id='flow',duration=25,half=1,roster=flow
       if(Math.hypot(dx,dz)>.004){const desired=yawFor(dx,dz),delta=Math.atan2(Math.sin(desired-heading),Math.cos(desired-heading));heading+=clamp(delta,-4.2/avoidanceRate,4.2/avoidanceRate);}
       angles.push(heading);
     }
-    const idleYaw=t=>{const f=clamp(t*avoidanceRate,0,angles.length-1),i=Math.floor(f);return angles[i]+(angles[Math.min(i+1,angles.length-1)]-angles[i])*(f-i);};idleHeadings.set(p.id,idleYaw);path.idleYaw=idleYaw;
+    const idleYaw=t=>{const f=clamp(t*avoidanceRate,0,angles.length-1),i=Math.floor(f);return angles[i]+(angles[Math.min(i+1,angles.length-1)]-angles[i])*(f-i);};path.idleYaw=idleYaw;
   }
   for(let frame=0;frame<avoidanceCount;frame++){
     const t=Math.min(endTime,frame/avoidanceRate),points=new Map(collisionIds.map(id=>[id,tracks.get(id)(t)])),mobility=new Map(roster.map(p=>[p.id,p.number===1?0:contactMobility(p.id,t)])),separated=separatePlayers(points,{mobility,axes:collisionAxes,onlyAxes:true,iterations:3});
@@ -185,46 +244,99 @@ export function createMatchFlow({seed=1,id='flow',duration=25,half=1,roster=flow
   // Anticipation and recovery spread contact response over a short symmetric
   // window. It is baked from route time, not accumulated by render frames.
   for(const id of collisionIds){const raw=rawAvoidance.get(id),smooth=raw.map((_,frame)=>{const out=[0,0];let total=0;for(let i=-5;i<=5;i++){const weight=6-Math.abs(i),p=raw[clamp(frame+i,0,raw.length-1)];out[0]+=p[0]*weight;out[1]+=p[1]*weight;total+=weight;}return out.map(v=>v/total);});avoidance.set(id,t=>{const frame=clamp(t*avoidanceRate,0,smooth.length-1),i=Math.floor(frame),a=smooth[i],b=smooth[Math.min(i+1,smooth.length-1)];return a.map((v,k)=>v+(b[k]-v)*(frame-i));});}
-  const ballAt=t=>{
-    if(future&&t>=reset)return future.sample(t-reset,{ballOnly:true}).ball;
-    let c=commands.filter(c=>c.at<=t).at(-1),next=commands.find(c=>c.at>t);
-    if(!c){const first=commands[0];return first?vecLerp(entry.ball,first.start,ease(0,first.at,t)):entry.ball.slice();}
-    if(t<=c.arrive)return samplePassPhysics(c.start,c.end,t-c.at,c.arrive-c.at,{loft:c.loft,radius:BALL_RADIUS});
-    if(c.type==='shot'&&c.goal)return sampleLooseBall(c.end,[0,0,0],t-c.arrive,{radius:BALL_RADIUS}).position;
-    if(target&&!reset&&c===commands.at(-1))return vecLerp(c.end,target.ball,ease(c.arrive,duration,t));
-    const receive=sampleKick(c.receive,c.receiveYaw,t,c.arrive,{receiving:true,path:c.receivePath,pace:c.receivePace}),carry=sampleDribble(c.receivePath,t,{touchOffset:c.arrive,pace:c.receivePace}),v=t-c.arrive;
-    let ball=vecLerp(receive.ball,carry.ball,ease(.16,.48,v));if(next)ball=vecLerp(ball,next.start,ease(next.at-.55,next.at-.02,t));return ball;
-  };
+  const carryOptions=(pass,next)=>({
+    touchOffset:pass.arrive,
+    pace:pass.receivePace,
+    adaptive:true,
+    firstBall:pass.end,
+    lastTouch:next&&next.type!=='rebound'
+      ? {at:next.at,ball:next.start}
+      : undefined
+  });
+  function ballMotionAt(t) {
+    if(future&&t>=reset){
+      const next = future.sample(t-reset,{ballOnly:true});
+      return {position:next.ball,spin:next.ballSpin};
+    }
+    const current=commands.filter(c=>c.at<=t).at(-1);
+    const next=commands.find(c=>c.at>t);
+    if(!current)return entryTrack?entryTrack.at(t):{position:entry.ball.slice(),spin:[0,0,0]};
+    if(t<=current.arrive)return current.ballTrack.at(t-current.at);
+    if(current.netTrack)return current.netTrack.at(t-current.arrive);
+    if(current.rollout){
+      const rolling=current.rollout.at(t-current.arrive);
+      if(t===duration)return {...rolling,position:target.ball.slice()};
+      return rolling;
+    }
+    if(current.staging)return current.ballTrack.at(t-current.at);
+    const options=carryOptions(current,next);
+    const carry=sampleDribble(current.receivePath,t,{...options,ballOnly:true});
+    return {position:carry.ball,spin:carry.ballSpin};
+  }
+  const ballAt=t=>ballMotionAt(t).position;
   const initialRef=entry.actors.get('ref-0'),endRef=target?.actors.get('ref-0'),refMiddle=ballAt(endTime*.5),refStart=initialRef?xy(initialRef.hip):[-5,7],middleAim=[refMiddle[0]*.48-5,clamp(refMiddle[2]*.45+6,-25,25)],refMid=continuation?limit(refStart,middleAim,endTime*.5*4.3):middleAim,endAim=endRef&&!reset?xy(endRef.hip):[root[0]*.48-5,6],refEnd=continuation?limit(refMid,endAim,endTime*.5*4.3):endAim;
   const refPath=route([{t:0,p:refStart},{t:endTime*.5,p:refMid},{t:endTime,p:refEnd}],initialRef?velocity(initialRef):[0,0],targetVelocity?.get('ref-0')||[0,0]);
   function sample(t,{ballOnly=false}={}){
     t=clamp(t,0,duration);
     if(future&&t>=reset){const p=future.sample(t-reset,{ballOnly});return {...p,fade:Math.max(p.fade,1-ease(reset,reset+.55,t)),phase:t<reset+1.25?'kickoff':p.phase};}
-    const current=commands.filter(c=>c.at<=t).at(-1),next=commands.find(c=>c.at>t),ball=ballAt(t),actors=new Map();
+    const current=commands.filter(c=>c.at<=t).at(-1),next=commands.find(c=>c.at>t),ballMotion=ballMotionAt(t),ball=ballMotion.position,actors=new Map();
     if(!ballOnly)for(const p of roster){
-      const path=tracks.get(p.id),root=path(t),phase=p.number*.137,run=sampleLocomotion(path,t,{phase,pace:5.4}),walk=sampleLocomotion(path,t,{phase,pace:1.5}),speed=run.speed||0;let state=blendPose(sampleIdle(root,idleHeadings.get(p.id)(t),t),walk,ease(.08,.8,speed));state=blendPose(state,run,ease(1.6,3.1,speed));
+      const path=tracks.get(p.id),root=path(t),phase=p.number*.137;
+      let state=sampleLocomotion(path,t,{phase,pace:5.4,adaptive:true});
       const out=commands.filter(c=>c.sender===p.id&&c.type!=='rebound'&&Math.abs(c.at-t)<.85).sort((a,b)=>Math.abs(a.at-t)-Math.abs(b.at-t))[0],incoming=commands.filter(c=>c.receiver===p.id&&Math.abs(c.arrive-t)<.8).sort((a,b)=>Math.abs(a.arrive-t)-Math.abs(b.arrive-t))[0];
-      if(current?.receiver===p.id&&!current.staging&&t>current.arrive+.15){const carryWeight=ease(current.arrive+.15,current.arrive+.5,t)*(next?1-ease(next.at-.65,next.at-.45,t):1);state=blendPose(state,sampleDribble(path,t,{touchOffset:current.arrive,phase,pace:current.receivePace}).pose,carryWeight);}
-      if(incoming&&!incoming.staging&&Math.abs(t-incoming.arrive)<.8){const kick=sampleKick(incoming.receive,incoming.receiveYaw,t,incoming.arrive,{receiving:true,path,phase:p.number*.137,pace:incoming.receivePace});state=blendPose(state,kick.pose,ease(incoming.arrive-.8,incoming.arrive-.5,t)*(1-ease(incoming.arrive+.45,incoming.arrive+.8,t)));}
-      if(out&&Math.abs(t-out.at)<.85){const kick=sampleKick(out.origin,out.yaw,t,out.at,{path,pace:out.pace,phase:p.number*.137,technique:out.type==='shot'?'drive':out.loft?'loft':'inside',power:out.type==='shot'?1.2:1});state=blendPose(state,kick.pose,ease(out.at-.85,out.at-.55,t)*(1-ease(out.at+.45,out.at+.85,t)));}
-      if(shot&&p.team!==shot.team&&p.number===1&&t>shot.at-.3&&t<shot.arrive+2.4){const q=ease(shot.at,shot.arrive+.08,t),d=directionFor(shot.team,half),save=sampleIdle([49.3*d,shot.end[2]*q],-d*Math.PI/2,t);save.hip[1]=.88-.53*q;save.roll=-q*1.1;save.lean=.15;save.armPose='save';state=blendPose(state,save,ease(shot.at-.3,shot.at+.05,t)*(1-ease(shot.arrive+.7,shot.arrive+2.4,t)));}
-      const initial=entry.actors.get(p.id);if(initial&&t<.8)state=blendPose(translated(initial,root),state,ease(0,.8,t));
-      if(target&&!reset&&t>duration-.85){const final=target.actors.get(p.id);state=blendPose(state,translated(final,root),ease(duration-.85,duration,t));}
-      fitKickReach(state);actors.set(p.id,state);
+      if(current?.receiver===p.id&&!current.staging&&t>current.arrive+.15){const carryWeight=ease(current.arrive+.15,current.arrive+.5,t)*(next?1-ease(next.at-.65,next.at-.45,t):1);state=blendPose(state,sampleDribble(path,t,{...carryOptions(current,next),phase}).pose,carryWeight);}
+      if(incoming&&(!incoming.staging||incoming.rollout)&&Math.abs(t-incoming.arrive)<.8){const kick=sampleKick(incoming.receive,incoming.receiveYaw,t,incoming.arrive,{receiving:true,path,phase:p.number*.137,pace:incoming.receivePace});state=blendPose(state,kick.pose,ease(incoming.arrive-.8,incoming.arrive-.5,t)*(1-ease(incoming.arrive+.18,incoming.arrive+.56,t)));}
+      if(out&&Math.abs(t-out.at)<.85){const kick=sampleKick(out.origin,out.yaw,t,out.at,{path,pace:out.pace,phase:p.number*.137,technique:out.type==='shot'||out.driven?'drive':out.loft?'loft':'inside',power:out.type==='shot'?1.2:1});state=blendPose(state,kick.pose,ease(out.at-.85,out.at-.55,t)*(1-ease(out.at+.45,out.at+.85,t)));}
+      if(shot&&p.team!==shot.team&&p.number===1&&t>shot.arrive-.76&&t<shot.arrive+1.86){
+        const at=shot.arrive,d=directionFor(shot.team,half);
+        const save=sampleKeeperForShot(path(at-.52),-d*Math.PI/2,shot.end,t,at,{goal:shot.goal});
+        state=blendPose(state,save,ease(at-.76,at-.31,t)*(1-ease(at+1.10,at+1.86,t)));
+      }
+      // The incoming and outgoing clip poses already solve their own reach.
+      // Fit the play pose first so repeated soft limiting cannot dip the hips
+      // just before the cut to either exact clip pose.
+      fitKickReach(state);
+      const initial=entry.actors.get(p.id);
+      if(initial&&t<.8)state=blendPose(translated(initial,root),state,ease(0,.8,t));
+      if(target&&!reset&&t>duration-.85){
+        const final=target.actors.get(p.id);
+        const finishBlend=incoming?.rollout?Math.max(duration-.85,incoming.arrive+.12):duration-.85;
+        state=blendPose(state,translated(final,root),ease(finishBlend,duration,t));
+      }
+      actors.set(p.id,state);
     }
     if(!ballOnly){
       const weight=ease(.8,1.6,t)*(1-ease(endTime-1.6,endTime-.8,t));
       for(const [id,pose] of actors){const before=xy(pose.hip),delta=avoidance.get(id)(t),root=before.map((v,i)=>v+delta[i]*weight*contactMobility(id,t));actors.set(id,translated(pose,root));}
-      let ref=sampleLocomotion(refPath,t,{phase:.35,pace:3.8});const initial=entry.actors.get('ref-0');if(initial&&t<.8)ref=blendPose(translated(initial,refPath(t)),ref,ease(0,.8,t));if(target&&!reset&&t>duration-.85)ref=blendPose(ref,translated(target.actors.get('ref-0'),refPath(t)),ease(duration-.85,duration,t));actors.set('ref-0',ref);
+      const refGait=sampleLocomotion(refPath,t,{phase:.35,pace:3.8,adaptive:true,keepGait:true});
+      let ref=refGait;
+      const initial=entry.actors.get('ref-0');
+      if(initial&&t<.8)ref=blendPose(translated(initial,refPath(t)),ref,ease(0,.8,t));
+      if(target&&!reset&&t>duration-.85)ref=blendPose(ref,translated(target.actors.get('ref-0'),refPath(t)),ease(duration-.85,duration,t));
+      if(ref!==refGait)carryGaitRoute(refGait,ref);
+      actors.set('ref-0',ref);
     }
     let ownerTeam=current?(t>=current.arrive&&current.receiver?current.receiver.split('-')[0]:current.team):entry.team;
     const phase=current?.type==='shot'?(t<current.arrive?'shot':current.goal?'goal':'save'):current&&t<current.arrive?current.type:next?'carry':'build';
     const labels={shot:'슈팅',goal:'득점',save:'골키퍼 선방',rebound:'세컨드 볼 · 역습 전개',interception:t>=current?.arrive?'패스 차단 · 역습':'패스 경합',switch:'측면 전환',pass:'패스 전개',carry:'볼 컨트롤 · 동료 지원',build:'공격 전개'};
     if(!ballOnly&&t===0)for(const [who,pose] of entry.actors)if(actors.has(who))actors.set(who,pose);
     if(!ballOnly&&target&&!reset&&t===duration)for(const [who,pose] of target.actors)actors.set(who,pose);
-    return {ball,actors,team:ownerTeam,phase,action:kickoff&&t<1.25?'킥오프':labels[phase]||'공격 전개',inPlay:phase!=='goal'&&!(kickoff&&t<1.25),fade:reset?ease(reset-.45,reset,t):0,goal:phase==='goal'?shot.team:null,done:t>=duration};
+    return {ball,ballSpin:ballMotion.spin,actors,team:ownerTeam,phase,action:kickoff&&t<1.25?'킥오프':labels[phase]||'공격 전개',inPlay:phase!=='goal'&&!(kickoff&&t<1.25),fade:reset?ease(reset-.45,reset,t):0,goal:phase==='goal'?shot.team:null,done:t>=duration};
   }
-  return {id,duration,commands,events,sample,paths:tracks};
+  const audioCues=[];
+  for(let i=0;i<commands.length;i++){
+    const c=commands[i],next=commands[i+1];
+    if(c.type!=='rebound')audioCues.push({at:c.at,sound:c.type==='shot'?'shot':c.loft?'chip':'kick'});
+    if(!c.receiver||c.staging&&!c.rollout)continue;
+    audioCues.push({at:c.arrive,sound:'tap'});
+    if(next?.sender===c.receiver&&next.type!=='rebound'){
+      for(let at=c.arrive+.64;at<=next.at-.28+1e-9;at+=.64)audioCues.push({at,sound:'tap'});
+    }
+  }
+  if(shot?.goal)audioCues.push({at:shot.arrive,sound:'stop'});
+  if(future)audioCues.push({at:reset,sound:'start'},...future.audioCues.map(c=>({...c,at:c.at+reset})));
+  audioCues.sort((a,b)=>a.at-b.at);
+  return {id,duration,commands,events,audioCues,sample,paths:tracks};
 }
 
 export function applyFlowEvents(match,flow,time){

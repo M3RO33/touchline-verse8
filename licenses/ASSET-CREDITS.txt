@@ -1,51 +1,65 @@
-TOUCHLINE v16 — model, texture and animation credits
+TOUCHLINE v22 model, texture and animation credits
 
-CHARACTERS
-Quaternius: Universal Base Characters, Standard (free) version.
-Original asset: Superhero_Male_FullBody.gltf, with its body, eyes and eyebrows.
-License: CC0 1.0 Universal (public domain dedication).
-https://quaternius.com/packs/universalbasecharacters.html
-https://creativecommons.org/publicdomain/zero/1.0/
-The original license is preserved in licenses/LICENSE-Quaternius-characters.txt.
+MICROSOFT ROCKETBOX
+Microsoft Rocketbox Avatar Library, Sports_Male_02 footballer, original mesh,
+skin weights, and m301 body and head colour and normal maps.
+Copyright (c) 2020 Microsoft. Distributed under the MIT License.
+https://github.com/microsoft/Microsoft-Rocketbox
+https://github.com/microsoft/Microsoft-Rocketbox/blob/master/LICENSE.md
+The complete original notice is included in licenses/LICENSE-Microsoft-Rocketbox.txt.
 
-Textures: T_Superhero_Male_Dark, T_Eye_Brown and T_Hair_1_BaseColor, from the
-same CC0 character pack. Resized/encoded for the game. A skin tone variant,
-short-hair texture band and team uniforms were authored by TOUCHLINE.
+TOUCHLINE adapts the published 80-bone FBX to the game's 42-control contact
+rig. The original garment seams, exposed skin, face, hair, and studded boots
+are retained. A separate team-colour and kit-number projection replaces the
+stock jersey graphics. The native shoe surface is aligned to the existing
+turf and ball contact points. Skinning retains articulated fingers and face
+weights. Distant players use a simplified derivative of the same mesh.
 
-Changes to the CC0 character by TOUCHLINE:
-- Slimmed superhero limb/chest mass to adult football-player proportions.
-- Retargeted the native T-pose weights to the game's 42-controller skeleton.
-- Corrected palm/finger rest-plane alignment and thumb placement.
-- Tailored a football shirt and shorts from the weighted native surface.
-- Authored continuous cloth torso topology, removing anatomical navel folds.
-- Added fitted short hair, team jerseys, kit UVs, palette and collar openings.
-- Corrected shorts pelvis/thigh weights; removed permanently hidden body faces.
-- Simplified distant geometry while preserving shared buffers and skeletons.
-- Added deterministic garment/turf contact correction during falls.
+The gait curves also derive from Microsoft Rocketbox, under the same MIT
+notice. Source clips are m_idle_neutral_01, m_walk_neutral_01,
+m_run_neutral_01, and m_run_fast_01. TOUCHLINE samples the joint curves and
+adapts them to the game's planted feet and deterministic replays.
 
-The football boots are original TOUCHLINE procedural geometry, reshaped with
-slimmer uppers/soles, shorter heels and smaller team-colour panels. Their front
-contact surface is retained to keep the visible ball contact and VAR consistent.
-No MakeHuman anatomy, clothing, skin, eyes or hair are shipped in this version.
-
-ANIMATION REFERENCES USED IN THE RUNTIME
-Quaternius: Universal Animation Library 1, Standard, CC0 1.0.
-Source clips: Idle_Loop, Walk_Loop, Jog_Fwd_Loop and Sprint_Loop.
-Source world-joint trajectories were converted into deterministic body/arm
-curves. Football foot planting and ball-contact inverse kinematics remain in
-TOUCHLINE's solver. This is retargeted animation data, not a claim that all
-football motions are captured performances.
-https://quaternius.com/packs/universalanimationlibrary.html
-
-Carnegie Mellon University Graphics Lab Motion Capture Database:
+CARNEGIE MELLON UNIVERSITY GRAPHICS LAB MOTION CAPTURE DATABASE
 CMU subject 10, trial 03 (soccer kick), retargeted torso and arm timing curves.
-The database permits use, modification and redistribution; the data itself
-must not be resold. See the full distribution notice in the license records.
+The database permits use, modification and redistribution. The data itself
+must not be resold. See licenses/CMU-DISTRIBUTION.txt for the complete notice.
 https://mocap.cs.cmu.edu/
 https://mocap.cs.cmu.edu/faqs.php
 
-Tackles, reactions, gestures, foot/ball trajectories and rewind reconstruction
-also use original TOUCHLINE procedural animation and authored contact timing.
+QUATERNIUS
+Legacy locomotion source curves: Universal Animation Library 1, Standard,
+CC0 1.0, included with the project's prior implementation.
+https://quaternius.com/packs/universalanimationlibrary.html
 
-Three.js 0.180.0: MIT, see vendor/LICENSE-three.txt (source game) or
-licenses/LICENSE-three.txt (Verse8 package).
+Three.js 0.180.0 uses the MIT license. See vendor/LICENSE-three.txt in the
+game source or licenses/LICENSE-three.txt in the Verse8 source.
+
+Pitch sounds are synthesized by the game. No third-party recordings are bundled.
+
+REFEREE OUTFITS
+Teddy by Polygonal Mind, CC0 1.0; original VRM proportions preserved, gameplay motion retargeted.
+https://github.com/PolygonalMind/initiative-opensource-release/tree/main/PolygonalMind_OpenSource/2003_100AvatarsR1AssetPack/11_Teddy
+https://creativecommons.org/publicdomain/zero/1.0/
+
+Medical_Male_04, Microsoft Rocketbox Avatar Library. Copyright (c) 2020 Microsoft. MIT license.
+Original FBX and materials converted for the browser with game-motion adaptation.
+https://github.com/microsoft/Microsoft-Rocketbox/tree/master/Assets/Avatars/Professions/Medical_Male_04
+
+Prisoner by asadkhan1881, Creative Commons Attribution 4.0 International.
+Original model and texture images retained. Adaptations include metre-scale conversion, skin weights, arm and finger rigging, vertex skin-tone grading, and cloth lighting. The preview turntable was removed.
+https://sketchfab.com/3d-models/prisoner-e0898165a3e24b34bff0ca230d92c311
+https://creativecommons.org/licenses/by/4.0/
+Objaverse GLB source: https://huggingface.co/datasets/allenai/objaverse/resolve/main/glbs/000-105/e0898165a3e24b34bff0ca230d92c311.glb
+
+
+V29 ADDITIONAL REFEREE OUTFITS
+Blue Bunny (Character_HumanoidRig), Quaternius Platformer Game Kit, CC0 1.0.
+Original character proportions and joint layout retained; converted for the browser.
+https://quaternius.com/packs/ultimateplatformer.html
+
+Dogo Burger, Polygonal Mind 100 Avatars round 3, CC0 1.0.
+Original VRM geometry and texture retained; its own joint layout drives costume movement.
+https://shapeweld.com/free-vrm-models/dogo-burger
+https://creativecommons.org/publicdomain/zero/1.0/
+

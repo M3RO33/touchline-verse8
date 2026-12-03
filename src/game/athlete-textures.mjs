@@ -1,2 +1,7 @@
 import {ATHLETE_RESOURCES} from './athlete-resources.mjs';
-export const ATHLETE_TEXTURES={skin:ATHLETE_RESOURCES.skin,skinLight:ATHLETE_RESOURCES.skinLight,eye:ATHLETE_RESOURCES.eye,hair:ATHLETE_RESOURCES.hair};
+export const ATHLETE_TEXTURES = {
+  body: ATHLETE_RESOURCES.body,
+  head: ATHLETE_RESOURCES.head,
+  bodyNormal: ATHLETE_RESOURCES.bodyNormal,
+  headNormal: ATHLETE_RESOURCES.headNormal,
+};

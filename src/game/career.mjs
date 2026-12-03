@@ -1,3 +1,5 @@
+import {DEFAULT_OUTFIT, refereeOutfit, isSavedRefereeOutfit, retiredOutfitRefund} from './referee-outfits.mjs';
+
 // Saved locally. Cards are deliberately absent: callers grade only the restart/team.
 export const CAREER_VERSION=1;
 export const CAREER_STORAGE_KEY='touchline.career.v1';
@@ -11,7 +13,7 @@ export const STAGES=Object.freeze([
   {id:'stadium',name:'스타디움',level:5,threshold:800,basePay:1000000,reviewSeconds:40,subtitle:'가장 큰 무대, 가장 중요한 판정'},
 ].map(stage=>Object.freeze(stage)));
 
-export const createCareer=()=>({version:CAREER_VERSION,reputation:0,level:1,funds:0,matches:0,decisions:0,correct:0,errors:0,judgmentIds:[],settledMatchIds:[]});
+export const createCareer=()=>({version:CAREER_VERSION,reputation:0,level:1,funds:0,matches:0,decisions:0,correct:0,errors:0,judgmentIds:[],settledMatchIds:[],ownedOutfits:[DEFAULT_OUTFIT],equippedOutfit:DEFAULT_OUTFIT});
 const nonnegativeInt=value=>Number.isSafeInteger(value)&&value>=0?value:0;
 const isId=value=>typeof value==='string'&&value.length>0&&value.length<=128&&value===value.trim();
 const retainedIds=(value,limit,check=isId)=>Array.isArray(value)?[...new Set(value.filter(check))].slice(-limit):[];
@@ -33,7 +35,30 @@ export function normalizeCareer(value){
   const correct=nonnegativeInt(value.correct),errors=nonnegativeInt(value.errors);
   const decisions=Math.min(Number.MAX_SAFE_INTEGER,Math.max(nonnegativeInt(value.decisions),correct+errors));
   const judgmentIds=Array.isArray(value.judgmentIds)?value.judgmentIds.filter(isJudgmentKey).map(key=>JSON.stringify(JSON.parse(key))):[];
-  return {version:CAREER_VERSION,reputation,level:Math.max(savedLevel,levelForReputation(reputation)),funds:nonnegativeInt(value.funds),matches:nonnegativeInt(value.matches),decisions,correct:Math.min(correct,decisions),errors:Math.min(errors,Math.max(0,decisions-correct)),judgmentIds:retainedIds(judgmentIds,MAX_JUDGMENT_IDS,isJudgmentKey),settledMatchIds:retainedIds(value.settledMatchIds,MAX_SETTLED_MATCH_IDS)};
+  const savedOutfits=new Set(Array.isArray(value.ownedOutfits)?value.ownedOutfits:[]);
+  // Removing retired IDs from the same stored profile consumes the refund.
+  const refund=[...savedOutfits].reduce((sum,id)=>sum+retiredOutfitRefund(id),0);
+  const funds=Math.min(Number.MAX_SAFE_INTEGER,nonnegativeInt(value.funds)+refund);
+  const ownedOutfits=[DEFAULT_OUTFIT,...[...savedOutfits].filter(id=>id!==DEFAULT_OUTFIT&&isSavedRefereeOutfit(id))];
+  const equippedOutfit=refereeOutfit(value.equippedOutfit)&&ownedOutfits.includes(value.equippedOutfit)
+    ? value.equippedOutfit : DEFAULT_OUTFIT;
+  return {version:CAREER_VERSION,reputation,level:Math.max(savedLevel,levelForReputation(reputation)),funds,matches:nonnegativeInt(value.matches),decisions,correct:Math.min(correct,decisions),errors:Math.min(errors,Math.max(0,decisions-correct)),judgmentIds:retainedIds(judgmentIds,MAX_JUDGMENT_IDS,isJudgmentKey),settledMatchIds:retainedIds(value.settledMatchIds,MAX_SETTLED_MATCH_IDS),ownedOutfits,equippedOutfit};
+}
+
+export function purchaseOutfit(value,id){
+  const profile=normalizeCareer(value),outfit=refereeOutfit(id);
+  if(!outfit)return {profile,reason:'unknown'};
+  if(profile.ownedOutfits.includes(id))return {profile,reason:'owned'};
+  if(profile.level<outfit.level)return {profile,reason:'locked'};
+  if(profile.funds<outfit.price)return {profile,reason:'funds'};
+  return {profile:{...profile,funds:profile.funds-outfit.price,ownedOutfits:[...profile.ownedOutfits,id],equippedOutfit:id},reason:null};
+}
+
+export function equipOutfit(value,id){
+  const profile=normalizeCareer(value);
+  if(!refereeOutfit(id))return {profile,reason:'unknown'};
+  if(!profile.ownedOutfits.includes(id))return {profile,reason:'unowned'};
+  return {profile:{...profile,equippedOutfit:id},reason:null};
 }
 
 export function canEnterStage(profile,stageId){
